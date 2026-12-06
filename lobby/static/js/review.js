@@ -958,10 +958,115 @@
         (tab === "builder" ? fields.name : fields.json).focus();
     }
 
+    // == Option suggestions ==
+
+    // What the option fields suggest: the options of the filter's game, or, for a filter for
+    // every game, the options of any of the room's games, those most of them have first. A
+    // game's options are asked for once, unless they couldn't be read yet.
+    const gameOptions = new Map();
+    let suggestionsFor = 0;
+    let suggestionRetry = null;
+    // How long to wait for options that couldn't be read yet, and how many times
+    const SUGGESTION_RETRY_MS = 5000;
+    const SUGGESTION_RETRIES = 24;
+    // How many games one request asks for, as the server takes
+    const OPTION_GAMES_PER_REQUEST = 500;
+    // Game names come from the YAMLs; one longer than this is no game, and could make the
+    // request too big for the server
+    const MAX_GAME_NAME_LENGTH = 200;
+
+    // Asks for the options of the games not known yet, returns whether some can't be read yet
+    async function fetchGameOptions(games) {
+        const unknown = games.filter((g) => !gameOptions.has(g));
+        let pending = false;
+        for (let i = 0; i < unknown.length; i += OPTION_GAMES_PER_REQUEST) {
+            const asked = unknown.slice(i, i + OPTION_GAMES_PER_REQUEST);
+            let found;
+            try {
+                found = await request("POST", `${api}/options`, { games: asked });
+            } catch {
+                return true;
+            }
+            for (const game of asked) {
+                if (found?.[game] && !found[game].pending) {
+                    gameOptions.set(game, found[game].options);
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        return pending;
+    }
+
+    async function suggestOptions(retries = SUGGESTION_RETRIES) {
+        const thisRequest = ++suggestionsFor;
+        clearTimeout(suggestionRetry);
+        const list = document.getElementById("rf-options");
+        const game = fields.game.value.trim();
+        const games = (game ? [game] : [...new Set(state.yamls.flatMap((y) => y.games))])
+            .filter((g) => g.length <= MAX_GAME_NAME_LENGTH);
+
+        // Another game's options don't stay up while this one's come, but a retry for the same
+        // games leaves what's known in place
+        if (retries === SUGGESTION_RETRIES && games.some((g) => !gameOptions.has(g))) {
+            list.replaceChildren();
+        }
+        const pending = await fetchGameOptions(games);
+        if (thisRequest !== suggestionsFor || !editor.open) {
+            return;
+        }
+
+        // Each option once, with how many of the games have it
+        const known = games.filter((g) => gameOptions.get(g)?.length);
+        const counts = new Map();
+        for (const g of known) {
+            for (const option of gameOptions.get(g)) {
+                const seen = counts.get(option.name);
+                counts.set(option.name, { option: seen?.option ?? option, count: (seen?.count ?? 0) + 1 });
+            }
+        }
+        const options = [...counts.values()]
+            .sort((a, b) => b.count - a.count || a.option.name.localeCompare(b.option.name));
+        const shown = options.map(({ option, count }) => {
+            const named = option.display_name !== option.name ? option.display_name : "";
+            const shared = known.length > 1 ? `${count}/${known.length}` : "";
+            const extra = [named, shared].filter(Boolean).join(", ");
+            // Some browsers show only the label, so it names the option too
+            return { value: option.name, label: extra ? `${option.name} (${extra})` : "" };
+        });
+        // Rebuilding the list closes it in some browsers, a retry that changes nothing doesn't
+        const same = list.options.length === shown.length
+            && shown.every((o, i) => list.options[i].value === o.value
+                && (list.options[i].getAttribute("label") ?? "") === o.label);
+        if (!same) {
+            list.replaceChildren(...shown.map((o) => el("option", { value: o.value, label: o.label || undefined })));
+        }
+
+        if (pending && retries > 0) {
+            suggestionRetry = setTimeout(() => suggestOptions(retries - 1), SUGGESTION_RETRY_MS);
+        }
+    }
+
+    // After a pause in typing, not for every partial name
+    let gameTyping = null;
+    fields.game.addEventListener("input", () => {
+        // A retry would ask for the name being typed
+        clearTimeout(suggestionRetry);
+        clearTimeout(gameTyping);
+        gameTyping = setTimeout(() => suggestOptions(), 400);
+    });
+    editor.addEventListener("close", () => {
+        // What's still coming doesn't fill the next filter's suggestions
+        suggestionsFor++;
+        clearTimeout(suggestionRetry);
+        clearTimeout(gameTyping);
+    });
+
     function loadFieldsFromModel() {
         fields.name.value = model.name ?? "";
         fields.description.value = model.description ?? "";
         fields.game.value = model.game ?? "";
+        suggestOptions();
         fields.severity.value = model.severity ?? "warning";
         fields.whenEnabled.checked = model.when !== null;
         renderPredicates();
@@ -1071,7 +1176,9 @@
     }
 
     function checkFields(pred) {
-        const path = el("input", { type: "text", value: pred.path, placeholder: "option", class: "rf-path" });
+        const path = el("input", {
+            type: "text", value: pred.path, placeholder: "option", class: "rf-path", list: "rf-options",
+        });
         path.addEventListener("input", () => { pred.path = path.value.trim(); });
 
         const typeSelect = el("select", {},

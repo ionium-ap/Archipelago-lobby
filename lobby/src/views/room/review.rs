@@ -33,7 +33,7 @@ use crate::error::{ApiError, ApiResult, RedirectTo, Result, WithContext, WithSta
 use crate::index_manager::IndexManager;
 use crate::jobs::OptionsGenQueue;
 use crate::session::Session;
-use crate::views::options_gen::{queue_options_def, GenerationStatus, OptionsCache};
+use crate::views::options_gen::{queue_options_def, GenerationStatus, OptionName, OptionsCache};
 use crate::yaml::games_of_yaml;
 use crate::{Context, LobbyConfig, TplContext};
 
@@ -396,62 +396,14 @@ async fn yaml_options(
         }
     }
 
-    // Only a base a worker serves gets its definitions generated
-    let mut games_without_options = Vec::new();
-    if !missing.is_empty() && index_manager.offered_bases().await.contains(base) {
-        // The queue's connections can all be taken by workers waiting for jobs, and the page
-        // doesn't wait on them. A world is only noted as queued once it is, so one that
-        // didn't make it in time is queued by a later load.
-        let deadline = tokio::time::Instant::now() + QUEUE_DEFINITIONS_TIMEOUT;
-        let mut timed_out = false;
-        for (game, (apworld, version)) in &missing {
-            match options_cache
-                .generation_status(base, apworld, version)
-                .await
-            {
-                Ok(GenerationStatus::NotQueued) => {}
-                Ok(GenerationStatus::Queued) => {
-                    games_without_options.push(game.clone());
-                    continue;
-                }
-                // Nothing is coming for it, its values are compared as written
-                Ok(GenerationStatus::Failed) => continue,
-                Err(e) => {
-                    tracing::warn!(%apworld, %version, %e, "Couldn't check queued definitions");
-                    continue;
-                }
-            }
-            // It's queued by a later load
-            games_without_options.push(game.clone());
-            if timed_out {
-                continue;
-            }
-            let queued = tokio::time::timeout_at(
-                deadline,
-                queue_options_def(apworld, version, base, options_gen_queue),
-            )
-            .await;
-            match queued {
-                Ok(Ok(())) => {
-                    if let Err(e) = options_cache
-                        .mark_generation_queued(base, apworld, version)
-                        .await
-                    {
-                        tracing::warn!(%apworld, %version, %e, "Couldn't note queued definitions");
-                    }
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(%apworld, %version, %e, "Couldn't queue option definitions");
-                }
-                Err(_) => {
-                    tracing::warn!("Timed out queueing option definitions");
-                    timed_out = true;
-                }
-            }
-        }
-        games_without_options.sort();
-        games_without_options.dedup();
-    }
+    let games_without_options = queue_missing_definitions(
+        base,
+        &missing,
+        index_manager,
+        options_gen_queue,
+        options_cache,
+    )
+    .await;
 
     for (options, worlds) in per_yaml.iter_mut().zip(&yaml_worlds) {
         for (game, apworld, version) in worlds {
@@ -462,6 +414,229 @@ async fn yaml_options(
     }
 
     (per_yaml, games_without_options)
+}
+
+/// Queues the generation of definitions that aren't cached, `(game, (apworld, version))`, for
+/// a page that does without them until a later load. Returns the games whose definitions are
+/// coming: the ones queued now, earlier, or that didn't make it in time and get queued by a
+/// later load, but not the ones whose generation failed.
+async fn queue_missing_definitions(
+    base: &Version,
+    missing: &[(String, (String, Version))],
+    index_manager: &IndexManager,
+    options_gen_queue: &OptionsGenQueue,
+    options_cache: &OptionsCache,
+) -> Vec<String> {
+    // Only a base a worker serves gets its definitions generated
+    let mut coming = Vec::new();
+    if missing.is_empty() || !index_manager.offered_bases().await.contains(base) {
+        return coming;
+    }
+
+    // The queue's connections can all be taken by workers waiting for jobs, and the page
+    // doesn't wait on them. A world is only noted as queued once it is, so one that didn't
+    // make it in time is queued by a later load.
+    let deadline = tokio::time::Instant::now() + QUEUE_DEFINITIONS_TIMEOUT;
+    let mut timed_out = false;
+    for (game, (apworld, version)) in missing {
+        match options_cache
+            .generation_status(base, apworld, version)
+            .await
+        {
+            Ok(GenerationStatus::NotQueued) => {}
+            Ok(GenerationStatus::Queued) => {
+                coming.push(game.clone());
+                continue;
+            }
+            // Nothing is coming for it
+            Ok(GenerationStatus::Failed) => continue,
+            // Not known not to come, a later load checks again
+            Err(e) => {
+                tracing::warn!(%apworld, %version, %e, "Couldn't check queued definitions");
+                coming.push(game.clone());
+                continue;
+            }
+        }
+        // It's queued by a later load
+        coming.push(game.clone());
+        if timed_out {
+            continue;
+        }
+        let queued = tokio::time::timeout_at(
+            deadline,
+            queue_options_def(apworld, version, base, options_gen_queue),
+        )
+        .await;
+        match queued {
+            Ok(Ok(())) => {
+                if let Err(e) = options_cache
+                    .mark_generation_queued(base, apworld, version)
+                    .await
+                {
+                    tracing::warn!(%apworld, %version, %e, "Couldn't note queued definitions");
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(%apworld, %version, %e, "Couldn't queue option definitions");
+            }
+            Err(_) => {
+                tracing::warn!("Timed out queueing option definitions");
+                timed_out = true;
+            }
+        }
+    }
+    coming.sort();
+    coming.dedup();
+
+    coming
+}
+
+/// How many games the filter editor can ask the options of at once
+const MAX_OPTION_NAME_GAMES: usize = 500;
+
+/// How big a request for the options of games can be: that many long game names
+const MAX_OPTION_NAMES_BODY_KIB: u64 = 256;
+
+#[derive(Deserialize)]
+struct OptionNamesRequest {
+    games: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct GameOptionNames {
+    options: Vec<OptionName>,
+    /// Whether the options can't be read yet, as their definitions are being generated or
+    /// couldn't be read, and asking again later gets them
+    pending: bool,
+}
+
+/// The options of games, for the filter editor to suggest. A game is at the version the
+/// room's YAMLs were validated with when the room's base still has it, as `yaml_options` finds
+/// it, and at the one the room's manifest has otherwise. A game the lobby doesn't know has no
+/// options.
+#[post("/api/room/<room_id>/review/options", data = "<data>")]
+#[tracing::instrument(skip(session, ctx, data, index_manager, options_gen_queue, options_cache))]
+async fn game_option_names(
+    room_id: RoomId,
+    data: Data<'_>,
+    session: Session,
+    ctx: &State<Context>,
+    index_manager: &State<IndexManager>,
+    options_gen_queue: &State<OptionsGenQueue>,
+    options_cache: &State<OptionsCache>,
+) -> ApiResult<Json<HashMap<String, GameOptionNames>>> {
+    let mut conn = ctx.db_pool.get().await?;
+    let room = reviewable_room(room_id, &session, &mut conn).await?;
+
+    // Not with `read_json`, whose limit is too small for the games of a big room
+    let body = read_body(data, MAX_OPTION_NAMES_BODY_KIB).await?;
+    let request: OptionNamesRequest =
+        serde_json::from_str(&body).map_err(|e| bad_request(anyhow!("Invalid request: {e}")))?;
+    let mut games = request.games;
+    if games.len() > MAX_OPTION_NAME_GAMES {
+        return Err(bad_request(anyhow!(
+            "Ask for at most {MAX_OPTION_NAME_GAMES} games at once"
+        )));
+    }
+    games.sort();
+    games.dedup();
+
+    let validated = db::get_room_yaml_apworlds(room_id, &mut conn).await?;
+    drop(conn);
+    let base = &room.ap_version.0;
+
+    let mut names = games
+        .iter()
+        .map(|game| {
+            let none = GameOptionNames {
+                options: vec![],
+                pending: false,
+            };
+            (game.clone(), none)
+        })
+        .collect::<HashMap<_, _>>();
+
+    // The world of each game, the lock on the index let go of before the cache is read
+    let worlds = {
+        let Ok(index) = index_manager.index_for(base).await else {
+            return Ok(Json(names));
+        };
+        let mut by_game = HashMap::new();
+        for (apworld, world) in &index.worlds {
+            by_game
+                .entry(world.name.as_str())
+                .or_insert((apworld, world));
+        }
+        // The version most of the room's YAMLs were validated with, of each world the base
+        // still has it of
+        let mut validated_counts: HashMap<(&String, &Version), usize> = HashMap::new();
+        for (apworld, version) in validated.iter().flatten() {
+            *validated_counts.entry((apworld, version)).or_default() += 1;
+        }
+
+        games
+            .iter()
+            .filter_map(|game| {
+                let (apworld, world) = by_game.get(game.as_str())?;
+                let most_validated = validated_counts
+                    .iter()
+                    .filter(|((name, version), _)| {
+                        name == apworld && world.versions.contains_key(version)
+                    })
+                    .max_by_key(|((_, version), count)| (**count, (*version).clone()))
+                    .map(|((_, version), _)| (*version).clone());
+                let version = match most_validated {
+                    Some(version) => version,
+                    None => {
+                        room.settings
+                            .manifest
+                            .resolve_from_game_name(game, &index)
+                            .ok()?
+                            .1
+                    }
+                };
+                Some((game.clone(), ((*apworld).clone(), version)))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut missing = Vec::new();
+    for (game, (apworld, version)) in worlds {
+        match options_cache.get_names(base, &apworld, &version).await {
+            Ok(Some(found)) => {
+                names.insert(
+                    game,
+                    GameOptionNames {
+                        options: found,
+                        pending: false,
+                    },
+                );
+            }
+            Ok(None) => missing.push((game, (apworld, version))),
+            Err(e) => {
+                tracing::warn!(%apworld, %version, %e, "Couldn't read option names");
+                if let Some(names) = names.get_mut(&game) {
+                    names.pending = true;
+                }
+            }
+        }
+    }
+
+    let coming = queue_missing_definitions(
+        base,
+        &missing,
+        index_manager,
+        options_gen_queue,
+        options_cache,
+    )
+    .await;
+    for game in coming {
+        if let Some(names) = names.get_mut(&game) {
+            names.pending = true;
+        }
+    }
+
+    Ok(Json(names))
 }
 
 /// Everything the review tab shows: the filters, and what they flag in each YAML
@@ -1216,6 +1391,7 @@ pub fn routes() -> Vec<rocket::Route> {
         review_page,
         review_data,
         review_status,
+        game_option_names,
         create_filter,
         update_filter,
         set_filter_enabled,

@@ -23,6 +23,7 @@ use rocket::{
     FromForm, Route, State,
 };
 use semver::Version;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
@@ -141,6 +142,10 @@ impl OptionsCache {
         format!("option_values:{base}:{apworld_name}:{version}")
     }
 
+    fn names_key(&self, base: &Version, apworld_name: &str, version: &Version) -> String {
+        format!("option_names:{base}:{apworld_name}:{version}")
+    }
+
     /// What the values of the world's options stand for, for the review filters. `None` when
     /// the definitions aren't cached, or are from a worker that didn't say.
     ///
@@ -154,43 +159,78 @@ impl OptionsCache {
         version: &Version,
     ) -> anyhow::Result<Option<GameOptions>> {
         let key = self.values_key(base, apworld_name, version);
-        // Values another lobby wrote in a form this one can't read are replaced, so that they
-        // aren't made again from the definitions on every read
+        self.get_derived(key, base, apworld_name, version, option_values)
+            .await
+    }
+
+    /// The names of the world's options, for the review filter editor to suggest. `None` when
+    /// the definitions aren't cached. Kept apart from the definitions like the values.
+    pub async fn get_names(
+        &self,
+        base: &Version,
+        apworld_name: &str,
+        version: &Version,
+    ) -> anyhow::Result<Option<Vec<OptionName>>> {
+        let key = self.names_key(base, apworld_name, version);
+        self.get_derived(key, base, apworld_name, version, |options| {
+            Some(option_names(options))
+        })
+        .await
+    }
+
+    /// Something made from the world's definitions with `derive` and cached at `key`, see
+    /// `get_values`
+    async fn get_derived<T: Serialize + DeserializeOwned>(
+        &self,
+        key: String,
+        base: &Version,
+        apworld_name: &str,
+        version: &Version,
+        derive: impl FnOnce(&OptionsDef) -> Option<T>,
+    ) -> anyhow::Result<Option<T>> {
+        // What another lobby wrote in a form this one can't read is replaced, so that it isn't
+        // made again from the definitions on every read
         let mut unreadable = false;
         {
             let mut redis = self.redis_pool.get().await?;
             let stored: Option<Vec<u8>> = redis.get(&key).await?;
             if let Some(stored) = stored {
-                match serde_json::from_slice::<Option<GameOptions>>(&stored) {
-                    Ok(values) => return Ok(values),
+                match serde_json::from_slice::<Option<T>>(&stored) {
+                    Ok(derived) => return Ok(derived),
                     Err(e) => {
-                        tracing::warn!(%base, %apworld_name, %version, %e, "Ignoring unreadable option values");
+                        tracing::warn!(%key, %e, "Ignoring unreadable cached options");
                         unreadable = true;
                     }
                 }
             }
         }
 
-        // Definitions cached before their values were
+        // Definitions cached before this was
         let Some(options) = self.get(base, apworld_name, version).await? else {
             return Ok(None);
         };
-        let values = option_values(&options);
-        self.insert_values(&key, values.as_ref(), !unreadable).await;
+        let derived = derive(&options);
+        self.insert_derived(&key, derived.as_ref(), !unreadable)
+            .await;
 
-        Ok(values)
+        Ok(derived)
     }
 
-    /// Caches values, or that the definitions have none (`null`). `only_if_missing` leaves
-    /// values already there, which can be newer than the definitions these were made from. A
-    /// failure is only logged: the values are made again from the definitions when they're
-    /// missing.
-    async fn insert_values(&self, key: &str, values: Option<&GameOptions>, only_if_missing: bool) {
+    /// Caches something made from definitions, or that they have none of it (`null`).
+    /// `only_if_missing` leaves what's already there, which can be newer than the definitions
+    /// this was made from. A failure is only logged: it's made again from the definitions when
+    /// it's missing.
+    async fn insert_derived<T: Serialize>(
+        &self,
+        key: &str,
+        derived: Option<&T>,
+        only_if_missing: bool,
+    ) {
         let insert = async {
             let mut redis = self.redis_pool.get().await?;
             let mut set = redis::cmd("SET");
             set.arg(key)
-                .arg(serde_json::to_vec(&values)?)
+                .arg(serde_json::to_vec(&derived)?)
                 .arg("EX")
                 .arg(OPTIONS_CACHE_TTL_SECS);
             if only_if_missing {
@@ -200,7 +240,7 @@ impl OptionsCache {
             anyhow::Ok(())
         };
         if let Err(e) = insert.await {
-            tracing::warn!(%key, %e, "Couldn't cache option values");
+            tracing::warn!(%key, %e, "Couldn't cache options");
         }
     }
 
@@ -305,16 +345,46 @@ impl OptionsCache {
             .await?;
         drop(redis);
 
-        // Replaces values from earlier definitions, `null` when these have none
-        self.insert_values(
+        // Replaces what was made from earlier definitions, values with `null` when these have
+        // none
+        self.insert_derived(
             &self.values_key(base, apworld_name, version),
             option_values(options).as_ref(),
+            false,
+        )
+        .await;
+        self.insert_derived(
+            &self.names_key(base, apworld_name, version),
+            Some(&option_names(options)),
             false,
         )
         .await;
 
         Ok(())
     }
+}
+
+/// An option of a world, for the review filter editor to suggest
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionName {
+    pub name: String,
+    pub display_name: String,
+}
+
+/// The names of the options, by name
+pub(crate) fn option_names(options: &OptionsDef) -> Vec<OptionName> {
+    let mut names = options
+        .values()
+        .flat_map(|group| group.iter())
+        .map(|(name, def)| OptionName {
+            name: name.clone(),
+            display_name: def.display_name.clone(),
+        })
+        .collect::<Vec<_>>();
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    names.dedup_by(|a, b| a.name == b.name);
+
+    names
 }
 
 /// What the values of the options stand for, see `review_filters::options`. `None` when the
@@ -1422,6 +1492,45 @@ mod tests {
     }
 
     #[rocket::async_test]
+    async fn test_option_names_are_cached_with_the_definitions() {
+        let valkey = start_valkey();
+        let pool = redis_pool(&valkey);
+        let cache = OptionsCache::new(pool.clone(), LEGACY);
+        let version = Version::new(1, 0, 0);
+        assert!(cache
+            .get_names(&LEGACY, "world", &version)
+            .await
+            .unwrap()
+            .is_none());
+
+        // As a lobby that didn't keep the names apart stored the definitions
+        let mut redis = pool.get().await.unwrap();
+        redis
+            .set::<_, _, ()>(
+                cache.key(&LEGACY, "world", &version),
+                encode_options_def(&test_options()).unwrap(),
+            )
+            .await
+            .unwrap();
+        let expected = vec![OptionName {
+            name: "difficulty".to_string(),
+            display_name: "Difficulty".to_string(),
+        }];
+        let names = cache.get_names(&LEGACY, "world", &version).await.unwrap();
+        assert_eq!(names.as_ref(), Some(&expected));
+
+        // A job's definitions replace them
+        let mut options = test_options();
+        options["Game Options"]["difficulty"].display_name = "How hard".to_string();
+        cache
+            .insert(&LEGACY, "world", &version, &options)
+            .await
+            .unwrap();
+        let names = cache.get_names(&LEGACY, "world", &version).await.unwrap();
+        assert_eq!(names.unwrap()[0].display_name, "How hard");
+    }
+
+    #[rocket::async_test]
     async fn test_option_values_come_from_definitions_cached_before_them() {
         let valkey = start_valkey();
         let pool = redis_pool(&valkey);
@@ -1500,15 +1609,15 @@ mod tests {
         let key = cache.values_key(&LEGACY, "world", &version);
 
         let values = option_values(&test_options()).unwrap();
-        cache.insert_values(&key, Some(&values), false).await;
-        cache.insert_values(&key, None, true).await;
+        cache.insert_derived(&key, Some(&values), false).await;
+        cache.insert_derived::<GameOptions>(&key, None, true).await;
         assert!(cache
             .get_values(&LEGACY, "world", &version)
             .await
             .unwrap()
             .is_some());
 
-        cache.insert_values(&key, None, false).await;
+        cache.insert_derived::<GameOptions>(&key, None, false).await;
         assert!(cache
             .get_values(&LEGACY, "world", &version)
             .await
