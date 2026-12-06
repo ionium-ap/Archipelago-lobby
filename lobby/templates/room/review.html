@@ -56,12 +56,13 @@
     <div class="review-table-scroll">
     <table class="styled review-results">
         <thead>
+            {# Clicking a header with a sort key sorts by it, see `review.js` #}
             <tr>
-                <th>Player</th>
-                <th>Game</th>
-                <th>Uploaded by</th>
-                <th>Flags</th>
-                <th class="shrink">Review</th>
+                <th data-sort-key="player" tabindex="0">Player</th>
+                <th data-sort-key="game" tabindex="0">Game</th>
+                <th data-sort-key="owner" tabindex="0">Uploaded by</th>
+                <th data-sort-key="flags" tabindex="0">Flags</th>
+                <th class="shrink" data-sort-key="review" tabindex="0">Review</th>
                 <th class="shrink"></th>
             </tr>
         </thead>

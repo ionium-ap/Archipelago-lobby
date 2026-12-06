@@ -39,6 +39,8 @@
     ];
 
     let state = { builtins: [], filters: [], yamls: [] };
+    // Whether `state` is the server's yet, and not the empty one the page starts with
+    let loadedOnce = false;
 
     // == Helpers ==
 
@@ -137,6 +139,7 @@
             return;
         }
         state = loaded;
+        loadedOnce = true;
         render();
     }
 
@@ -300,6 +303,67 @@
         return Math.max(-1, ...flags.map((f) => SEVERITY_RANK[f.severity]));
     }
 
+    // == Sorting ==
+
+    // What's left to look at first, YAMLs marked OK last. The table is in this order unless a
+    // reviewer sorts it by a column, and rows the column doesn't tell apart are too.
+    function lookAtFirst(a, b) {
+        return isDone(a.yaml) - isDone(b.yaml)
+            || b.rank - a.rank
+            || b.flags.length - a.flags.length
+            || a.yaml.player_name.localeCompare(b.yaml.player_name);
+    }
+
+    const byText = (text) => (a, b) => text(a.yaml).localeCompare(text(b.yaml), undefined, { sensitivity: "base" });
+    // What's left to do first
+    const REVIEW_ORDER = { unreviewed: 0, changed: 1, needs_changes: 2, ok: 3 };
+    // The columns the table can be sorted by, in ascending order
+    const SORTS = {
+        player: byText((y) => y.player_name),
+        game: byText((y) => y.games.join(", ")),
+        owner: byText((y) => y.owner_name),
+        // Least severe first, then fewest
+        flags: (a, b) => a.rank - b.rank || a.flags.length - b.flags.length,
+        review: (a, b) => REVIEW_ORDER[reviewState(a.yaml)] - REVIEW_ORDER[reviewState(b.yaml)],
+    };
+    let sortKey = null;
+    let sortDir = "asc";
+
+    const resultHeaders = document.querySelectorAll(".review-results th[data-sort-key]");
+    // Ascending, then descending, then back to what's left to look at first
+    function sortByColumn(key) {
+        if (sortKey !== key) {
+            sortKey = key;
+            sortDir = "asc";
+        } else if (sortDir === "asc") {
+            sortDir = "desc";
+        } else {
+            sortKey = null;
+        }
+        for (const header of resultHeaders) {
+            header.querySelector(".sort-indicator")?.remove();
+            header.removeAttribute("aria-sort");
+            if (header.dataset.sortKey === sortKey) {
+                header.setAttribute("aria-sort", sortDir === "asc" ? "ascending" : "descending");
+                header.append(el("i", { class: `fa sort-indicator fa-sort-${sortDir === "asc" ? "up" : "down"}` }));
+            }
+        }
+        // Before the first load, the table says it's loading
+        if (loadedOnce) {
+            renderResults();
+        }
+    }
+    for (const header of resultHeaders) {
+        header.addEventListener("click", () => sortByColumn(header.dataset.sortKey));
+        header.addEventListener("keydown", (e) => {
+            // A held key repeats, which would cycle through the orders
+            if ((e.key === "Enter" || e.key === " ") && !e.repeat) {
+                e.preventDefault();
+                sortByColumn(header.dataset.sortKey);
+            }
+        });
+    }
+
     function renderResults() {
         const body = document.getElementById("review-results-body");
         const query = search.value.trim().toLowerCase();
@@ -325,12 +389,10 @@
             rows.push({ yaml, flags, rank: worstRank(flags, yaml) });
         }
 
-        // What's left to look at first, YAMLs marked OK last
-        rows.sort((a, b) =>
-            isDone(a.yaml) - isDone(b.yaml)
-            || b.rank - a.rank
-            || b.flags.length - a.flags.length
-            || a.yaml.player_name.localeCompare(b.yaml.player_name));
+        rows.sort((a, b) => {
+            const sorted = sortKey ? SORTS[sortKey](a, b) : 0;
+            return (sortDir === "asc" ? sorted : -sorted) || lookAtFirst(a, b);
+        });
 
         const pending = document.getElementById("review-options-pending");
         const games = state.games_without_options || [];
