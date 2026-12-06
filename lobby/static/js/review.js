@@ -330,6 +330,14 @@
             || b.flags.length - a.flags.length
             || a.yaml.player_name.localeCompare(b.yaml.player_name));
 
+        const pending = document.getElementById("review-options-pending");
+        const games = state.games_without_options || [];
+        pending.hidden = games.length === 0;
+        pending.textContent = games.length === 0 ? "" :
+            `The options of ${games.join(", ")} haven't been looked up yet, they're being `
+            + "generated. Until then, filters compare their values as written: a named value "
+            + "doesn't match the number it stands for. Reload in a minute.";
+
         const reviewed = state.yamls.filter((y) => y.mark && !y.mark.changed).length;
         document.getElementById("review-summary").textContent =
             `${flagged} of ${state.yamls.length} YAMLs flagged, ${reviewed} reviewed`;

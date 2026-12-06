@@ -8,10 +8,12 @@ use saphyr::{LoadableYamlNode, YamlOwned as Value};
 use serde::{Deserialize, Serialize};
 
 pub mod builtin;
+pub mod options;
 pub mod rules;
 pub mod triggers;
 
 pub use builtin::{BuiltinRule, RoomYaml, builtin_rules};
+pub use options::{GameOptions, OptionDefinitions, OptionKind, OptionValues};
 pub use rules::{Outcome, Predicate, Rule, RuleCheck, Severity};
 
 pub const MAX_NAME_LEN: usize = 200;
@@ -291,13 +293,15 @@ pub fn extract_game_names(yaml: &Value) -> Vec<String> {
 }
 
 /// Evaluates filters on a YAML, after applying its triggers. `fallback_game` is used when the
-/// YAML doesn't say which games it can roll. `room_yamls` are the players of the room, for the
-/// builtins that look at the whole room.
+/// YAML doesn't say which games it can roll. `options` are those of the games known, which
+/// filters compare values with (see [`options`]). `room_yamls` are the players of the room,
+/// for the builtins that look at the whole room.
 pub fn evaluate_yaml(
     content: &str,
     fallback_game: &str,
     player_name: &str,
     filters: &[ActiveFilter<'_>],
+    options: &OptionDefinitions,
     room_yamls: &[RoomYaml],
 ) -> YamlEvaluation {
     let parsed = match Value::load_from_str(content) {
@@ -328,10 +332,15 @@ pub fn evaluate_yaml(
 
     let mut flags = Vec::new();
     for game in &games {
+        let game_options = options.get(game).map(|options| options.as_ref());
         for active in filters {
             let result = match active.filter {
-                FilterRef::Custom(filter) => rules::evaluate_rule(&filter.rule, &resolved, game),
-                FilterRef::Builtin(rule) => rule.evaluate(&resolved, game, player_name, room_yamls),
+                FilterRef::Custom(filter) => {
+                    rules::evaluate_rule(&filter.rule, &resolved, game, game_options)
+                }
+                FilterRef::Builtin(rule) => {
+                    rule.evaluate(&resolved, game, game_options, player_name, room_yamls)
+                }
             };
             if !matches!(result.outcome, Outcome::Fail | Outcome::Error) {
                 continue;
@@ -458,7 +467,7 @@ mod tests {
         let f = filter(DEATH_LINK);
         let filters = [custom("1", &f)];
         let yaml = "name: P1\ngame: Test\nTest:\n  death_link: true\n";
-        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &[]);
+        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &OptionDefinitions::new(), &[]);
         assert_eq!(eval.games, vec!["Test"]);
         assert_eq!(eval.flags.len(), 1);
         assert_eq!(eval.flags[0].filter_id, "1");
@@ -466,7 +475,7 @@ mod tests {
         assert!(eval.flags[0].game.is_none());
 
         let yaml = "name: P1\ngame: Test\nTest:\n  death_link: false\n";
-        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &[]);
+        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &OptionDefinitions::new(), &[]);
         assert!(eval.flags.is_empty());
     }
 
@@ -488,7 +497,7 @@ triggers:
       Test:
         death_link: true
 "#;
-        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &[]);
+        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &OptionDefinitions::new(), &[]);
         assert_eq!(eval.flags.len(), 1);
     }
 
@@ -507,7 +516,14 @@ A:
 B:
   death_link: false
 "#;
-        let eval = evaluate_yaml(yaml, "Random", "P1", &filters, &[]);
+        let eval = evaluate_yaml(
+            yaml,
+            "Random",
+            "P1",
+            &filters,
+            &OptionDefinitions::new(),
+            &[],
+        );
         assert_eq!(eval.games, vec!["A", "B"]);
         assert_eq!(eval.flags.len(), 1);
         assert_eq!(eval.flags[0].game.as_deref(), Some("A"));
@@ -533,15 +549,187 @@ B:
             },
         ];
         let yaml = "name: P1\ngame: Test\nTest:\n  plando_items:\n    - items:\n        Sword: 1\n      world: P2\n";
-        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &room);
+        let eval = evaluate_yaml(
+            yaml,
+            "Test",
+            "P1",
+            &filters,
+            &OptionDefinitions::new(),
+            &room,
+        );
         assert_eq!(eval.flags.len(), 1);
         assert!(eval.flags[0].builtin);
         assert_eq!(eval.flags[0].severity, Severity::Error);
     }
 
+    fn lego_options() -> OptionDefinitions {
+        let named_range = |names: &[(&str, i64)], range| OptionValues {
+            kind: OptionKind::Range,
+            names: names.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+            range: Some(range),
+        };
+        let options = GameOptions::from([
+            (
+                "minikit_goal_amount".to_string(),
+                named_range(&[("use_percentage_option", -1)], (1, 360)),
+            ),
+            (
+                "complete_levels_goal_amount_percentage".to_string(),
+                named_range(&[("disabled", 0)], (1, 100)),
+            ),
+            (
+                "goal".to_string(),
+                OptionValues {
+                    kind: OptionKind::Choice,
+                    names: [
+                        ("defeat_vader".to_string(), 0),
+                        ("minikits".to_string(), 1),
+                        ("off".to_string(), 2),
+                    ]
+                    .into(),
+                    range: None,
+                },
+            ),
+            (
+                "death_link".to_string(),
+                OptionValues {
+                    kind: OptionKind::Toggle,
+                    names: Default::default(),
+                    range: None,
+                },
+            ),
+        ]);
+        OptionDefinitions::from([("Lego".to_string(), std::sync::Arc::new(options))])
+    }
+
+    fn flagged(filter: &Filter, yaml: &str, options: &OptionDefinitions) -> bool {
+        let filters = [custom("1", filter)];
+        !evaluate_yaml(yaml, "Lego", "P1", &filters, options, &[])
+            .flags
+            .is_empty()
+    }
+
+    #[test]
+    fn test_named_values_compare_as_their_numbers() {
+        let named = "name: P1\ngame: Lego\nLego:\n  minikit_goal_amount: use_percentage_option\n  complete_levels_goal_amount_percentage: disabled\n";
+        let numbers = "name: P1\ngame: Lego\nLego:\n  minikit_goal_amount: -1\n  complete_levels_goal_amount_percentage: 0\n";
+        let options = lego_options();
+
+        let less_than = filter_with_then(
+            r#"{"type": "or", "predicates": [
+                {"type": "check", "path": "minikit_goal_amount", "check": {"type": "less_than", "value": 0}},
+                {"type": "check", "path": "complete_levels_goal_amount_percentage", "check": {"type": "less_than", "value": 1}}
+            ]}"#,
+        );
+        assert!(flagged(&less_than, named, &options));
+        assert!(flagged(&less_than, numbers, &options));
+
+        let equals = filter_with_then(
+            r#"{"type": "check", "path": "minikit_goal_amount", "check": {"type": "equals", "value": "use_percentage_option"}}"#,
+        );
+        assert!(flagged(&equals, named, &options));
+        assert!(flagged(&equals, numbers, &options));
+
+        let not_equals = filter_with_then(
+            r#"{"type": "check", "path": "minikit_goal_amount", "check": {"type": "not_equals", "value": "-1"}}"#,
+        );
+        assert!(!flagged(&not_equals, named, &options));
+        assert!(!flagged(&not_equals, numbers, &options));
+
+        let truthy = filter_with_then(
+            r#"{"type": "check", "path": "complete_levels_goal_amount_percentage", "check": {"type": "truthy"}}"#,
+        );
+        assert!(!flagged(&truthy, named, &options));
+        assert!(!flagged(&truthy, numbers, &options));
+
+        // A name that stands for a number other than 0 isn't on for it, it's read as a name
+        let minikits_on = filter_with_then(
+            r#"{"type": "check", "path": "minikit_goal_amount", "check": {"type": "truthy"}}"#,
+        );
+        assert!(!flagged(&minikits_on, named, &options));
+        assert!(flagged(&minikits_on, numbers, &options));
+
+        // Without the definitions, values compare as they're written
+        let unknown = OptionDefinitions::new();
+        assert!(!flagged(&less_than, named, &unknown));
+        assert!(flagged(&less_than, numbers, &unknown));
+        assert!(flagged(&equals, named, &unknown));
+        assert!(!flagged(&equals, numbers, &unknown));
+    }
+
+    #[test]
+    fn test_choices_and_toggles_compare_as_their_numbers() {
+        let options = lego_options();
+        let goal = filter_with_then(
+            r#"{"type": "check", "path": "goal", "check": {"type": "equals", "value": "minikits"}}"#,
+        );
+        assert!(flagged(&goal, "game: Lego\nLego:\n  goal: 1\n", &options));
+        assert!(flagged(
+            &goal,
+            "game: Lego\nLego:\n  goal: Minikits\n",
+            &options
+        ));
+        assert!(flagged(
+            &goal,
+            "game: Lego\nLego:\n  goal:\n    defeat_vader: 1\n    1: 1\n",
+            &options
+        ));
+        assert!(!flagged(&goal, "game: Lego\nLego:\n  goal: 0\n", &options));
+
+        // A choice is on or off by its name, not by whether its number is 0
+        let goal_on =
+            filter_with_then(r#"{"type": "check", "path": "goal", "check": {"type": "truthy"}}"#);
+        assert!(!flagged(
+            &goal_on,
+            "game: Lego\nLego:\n  goal: off\n",
+            &options
+        ));
+        assert!(!flagged(
+            &goal_on,
+            "game: Lego\nLego:\n  goal: defeat_vader\n",
+            &options
+        ));
+
+        let death_link = filter_with_then(
+            r#"{"type": "check", "path": "death_link", "check": {"type": "equals", "value": "true"}}"#,
+        );
+        for on in ["true", "on", "1", "'yes'"] {
+            let yaml = format!("game: Lego\nLego:\n  death_link: {on}\n");
+            assert!(flagged(&death_link, &yaml, &options), "{on}");
+        }
+        assert!(!flagged(
+            &death_link,
+            "game: Lego\nLego:\n  death_link: off\n",
+            &options
+        ));
+    }
+
+    #[test]
+    fn test_random_is_any_case_only_for_options() {
+        let options = lego_options();
+        let not_random = filter_with_then(
+            r#"{"type": "check", "path": "goal", "check": {"type": "not_equals", "value": "Random"}}"#,
+        );
+        // Free text that happens to be `Random` isn't rolled
+        let yaml = "game: Lego\nLego:\n  goal: Random\n";
+        assert!(!flagged(&not_random, yaml, &OptionDefinitions::new()));
+        // An option reads it as random, which can roll something other than `Random`
+        assert!(flagged(&not_random, yaml, &options));
+    }
+
+    #[test]
+    fn test_random_ranges_compare_with_named_values() {
+        let options = lego_options();
+        let equals = filter_with_then(
+            r#"{"type": "check", "path": "minikit_goal_amount", "check": {"type": "equals", "value": "use_percentage_option"}}"#,
+        );
+        let yaml = "game: Lego\nLego:\n  minikit_goal_amount: random-range-1-10\n";
+        assert!(!flagged(&equals, yaml, &options));
+    }
+
     #[test]
     fn test_evaluate_reports_unparseable_yaml() {
-        let eval = evaluate_yaml("a: [", "Test", "P1", &[], &[]);
+        let eval = evaluate_yaml("a: [", "Test", "P1", &[], &OptionDefinitions::new(), &[]);
         assert!(eval.parse_error.is_some());
         assert!(eval.flags.is_empty());
     }

@@ -129,6 +129,25 @@ def get_suggestions(option):
         return [key for key in option.options.keys() if key not in option.aliases]
     return None
 
+def get_values(option):
+    """The numbers that names stand for, aliases included, for filters to compare with"""
+    if issubclass(option, NamedRange):
+        names = option.special_range_names
+    elif issubclass(option, Choice):
+        # Holds the aliases, and the `true` and `false` that `on` and `off` get
+        names = option.options
+    else:
+        return None
+    # Plain ints: an IntEnum member of the apworld couldn't be unpickled by the parent
+    # process, which never loaded the apworld. The lobby reads them as 64-bit integers.
+    return {
+        str(name).lower(): int(value)
+        for name, value in names.items()
+        if isinstance(value, int)
+        and not isinstance(value, bool)
+        and -2**63 <= value < 2**63
+    }
+
 def get_valid_keys(option, world):
     if not issubclass(option, (OptionSet, OptionList, OptionCounter)):
         return None
@@ -183,6 +202,8 @@ class OptionsGenQueue(LobbyQueue):
                         option_def["choices"] = choices
                     if suggestions := get_suggestions(option_value):
                         option_def["suggestions"] = suggestions
+                    if (values := get_values(option_value)) is not None:
+                        option_def["values"] = values
                     if valid_keys is not None:
                         option_def["valid_keys"] = safe_json(valid_keys)
                     option_group_options[option_name] = option_def
