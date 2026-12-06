@@ -52,16 +52,19 @@ struct ReviewTpl<'a> {
     base: TplContext<'a>,
     room: Room,
     is_my_room: bool,
+    /// The games of the index for the room's base, that filters can be for
+    games: Vec<String>,
 }
 
 #[get("/room/<room_id>/review")]
-#[tracing::instrument(skip(redirect_to, session, ctx, lobby_config))]
+#[tracing::instrument(skip(redirect_to, session, ctx, lobby_config, index_manager))]
 async fn review_page<'a>(
     room_id: RoomId,
     redirect_to: &RedirectTo,
     session: Session,
     ctx: &State<Context>,
     lobby_config: &State<LobbyConfig>,
+    index_manager: &State<IndexManager>,
 ) -> Result<ReviewTpl<'a>> {
     redirect_to.set(&format!("/room/{room_id}"));
 
@@ -77,6 +80,20 @@ async fn review_page<'a>(
 
     let is_my_room = session.is_admin || session.user_id == Some(room.settings.author_id);
 
+    // The page lists the room's games too, so a base the index no longer describes only
+    // leaves these out. The page sorts them.
+    let games = match index_manager.index_for(&room.ap_version).await {
+        Ok(index) => index
+            .worlds
+            .values()
+            .map(|world| world.name.clone())
+            .collect(),
+        Err(e) => {
+            tracing::debug!(base = %room.ap_version.0, %e, "Couldn't list the index's games");
+            vec![]
+        }
+    };
+
     Ok(ReviewTpl {
         base: TplContext::from_session(
             "room",
@@ -88,6 +105,7 @@ async fn review_page<'a>(
         .await,
         room,
         is_my_room,
+        games,
     })
 }
 

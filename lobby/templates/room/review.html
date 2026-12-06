@@ -137,7 +137,11 @@
             <div>
                 <label for="rf-game">Game</label>
                 <input type="text" id="rf-game" list="rf-games" placeholder="Every game">
-                <datalist id="rf-games"></datalist>
+                <datalist id="rf-games">
+                    {%- for game in games %}
+                    <option value="{{ game }}">
+                    {%- endfor %}
+                </datalist>
             </div>
             <div>
                 <label for="rf-severity">Severity</label>

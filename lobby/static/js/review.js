@@ -5,6 +5,8 @@
 (() => {
     const root = document.getElementById("review");
     const roomId = root.dataset.roomId;
+    // The games of the lobby's index, which the page comes with, for the filter editor
+    const indexGames = [...document.querySelectorAll("#rf-games option")].map((o) => o.value);
     const api = `/api/room/${roomId}/review`;
 
     const SEVERITY_RANK = { info: 0, warning: 1, error: 2 };
@@ -933,7 +935,9 @@
         model.when ??= null;
 
         document.getElementById("review-editor-title").textContent = entry ? "Edit filter" : "New filter";
-        const games = [...new Set(state.yamls.flatMap((y) => y.games))].sort();
+        // The lobby's games, and the room's that it doesn't have
+        const games = [...new Set([...indexGames, ...state.yamls.flatMap((y) => y.games)])]
+            .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
         document.getElementById("rf-games").replaceChildren(...games.map((g) => el("option", { value: g })));
 
         hideEditorError();
