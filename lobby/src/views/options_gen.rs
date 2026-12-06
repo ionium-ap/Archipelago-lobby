@@ -16,7 +16,7 @@ use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use http::header::CONTENT_DISPOSITION;
 use indexmap::IndexMap;
 use redis::AsyncCommands;
-use review_filters::{GameOptions, OptionKind, OptionValues};
+use review_filters::{GameOptions, OptionDefault, OptionKind, OptionValues};
 use rocket::{
     form::Form,
     http::{uri::Host, Header, Status},
@@ -139,7 +139,9 @@ impl OptionsCache {
     }
 
     fn values_key(&self, base: &Version, apworld_name: &str, version: &Version) -> String {
-        format!("option_values:{base}:{apworld_name}:{version}")
+        // v2 has the options' defaults, which are made again from the definitions for values
+        // cached without them
+        format!("option_values_v2:{base}:{apworld_name}:{version}")
     }
 
     fn names_key(&self, base: &Version, apworld_name: &str, version: &Version) -> String {
@@ -404,14 +406,27 @@ pub(crate) fn option_values(options: &OptionsDef) -> Option<GameOptions> {
         } else {
             HashMap::new()
         };
-        values.insert(
-            name.clone(),
-            OptionValues {
-                kind,
-                names,
-                range: def.range,
-            },
-        );
+        let mut option = OptionValues {
+            kind,
+            names,
+            range: def.range,
+            default: None,
+        };
+        // A number, or a name of one (`get_default` in the worker names what it can)
+        option.default = match &def.default {
+            serde_json::Value::Number(n) => n.as_i64().map(OptionDefault::Number),
+            serde_json::Value::String(text) if text.trim().to_lowercase().starts_with("random") => {
+                Some(OptionDefault::Random(text.clone()))
+            }
+            serde_json::Value::String(text) => {
+                option.number_of_text(text).map(OptionDefault::Number)
+            }
+            serde_json::Value::Bool(b) => option
+                .number_of_text(&b.to_string())
+                .map(OptionDefault::Number),
+            _ => None,
+        };
+        values.insert(name.clone(), option);
     }
 
     Some(values)
@@ -1489,6 +1504,8 @@ mod tests {
         let difficulty = &values["difficulty"];
         assert_eq!(difficulty.kind, OptionKind::Choice);
         assert_eq!(difficulty.names["normal"], 1);
+        // The default, `normal`, as the number it stands for
+        assert_eq!(difficulty.default, Some(OptionDefault::Number(1)));
     }
 
     #[rocket::async_test]

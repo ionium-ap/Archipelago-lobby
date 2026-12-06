@@ -36,6 +36,7 @@
         { type: "or", label: "Any of" },
         { type: "at_least", label: "At least" },
         { type: "not", label: "Not" },
+        { type: "expression", label: "Expression" },
     ];
 
     let state = { builtins: [], filters: [], yamls: [] };
@@ -1176,6 +1177,16 @@
 
         if (pred.type === "check") {
             header.append(...checkFields(pred));
+        } else if (pred.type === "expression") {
+            const expression = el("input", {
+                type: "text", value: pred.expression ?? "", class: "rf-expression",
+                placeholder: "(MinPonCost + MaxPonCost) / 2 > 300",
+                title: "Options, numbers, + - * /, parentheses, min(..) and max(..), and one comparison: "
+                    + "> >= < <= == !=. An option the YAML doesn't set has its default; one that can roll "
+                    + "several values matches if one of them could.",
+            });
+            expression.addEventListener("input", () => { pred.expression = expression.value.trim(); });
+            header.append(expression);
         } else if (pred.type === "not") {
             box.append(el("div", { class: "rf-pred-children" },
                 predicateEditor(pred.predicate, (p) => { pred.predicate = p; }, null)));
@@ -1230,6 +1241,10 @@
                 return pred.type === "check" ? pred : (children.find((c) => c.type === "check") ?? newCheck());
             case "not":
                 return { type: "not", predicate: pred.type === "not" ? pred.predicate : pred };
+            case "expression":
+                return pred.type === "expression"
+                    ? pred
+                    : (children.find((c) => c.type === "expression") ?? { type: "expression", expression: "" });
             case "at_least":
                 return { type: "at_least", count: 1, predicates: children };
             default:

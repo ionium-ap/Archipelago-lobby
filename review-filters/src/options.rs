@@ -39,6 +39,17 @@ pub struct OptionValues {
     /// The bounds of a range, which `low` and `high` stand for
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<(i64, i64)>,
+    /// What a YAML that doesn't set the option has, when it's a number or a roll
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<OptionDefault>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OptionDefault {
+    Number(i64),
+    /// `random`, `random-range-..` and the like, rolled as in a YAML
+    Random(String),
 }
 
 impl OptionValues {
@@ -50,7 +61,8 @@ impl OptionValues {
                 OptionKind::Toggle => Some(b as i64),
                 // Archipelago reads it as the text, which `on` and `off` stand for too
                 OptionKind::Choice => self.names.get(if b { "true" } else { "false" }).copied(),
-                OptionKind::Range => None,
+                // As the text, see `number_of_text`
+                OptionKind::Range => self.number_of_text(if b { "true" } else { "false" }),
             };
         }
         if let Some(i) = val.as_integer() {
@@ -88,9 +100,32 @@ impl OptionValues {
                 if let Some(n) = self.names.get(&text) {
                     return Some(*n);
                 }
+                // Archipelago reads YAML 1.1, where these are booleans, which a range reads as
+                // `true` and `false`
+                let text = match text.as_str() {
+                    "yes" | "on" => "true".to_string(),
+                    "no" | "off" => "false".to_string(),
+                    _ => text,
+                };
+                if let Some(n) = self.names.get(&text) {
+                    return Some(*n);
+                }
+                let default = match self.default {
+                    Some(OptionDefault::Number(n)) => Some(n),
+                    _ => None,
+                };
                 match (text.as_str(), self.range) {
                     ("low", Some((low, _))) => Some(low),
                     ("high", Some((_, high))) => Some(high),
+                    ("default", _) => default,
+                    // A range from 0 reads these as on with its default, and off
+                    ("true", Some((0, _))) => default.filter(|&n| n != 0),
+                    ("false", Some((0, _)))
+                        if matches!(self.default, Some(OptionDefault::Random(_)))
+                            || default.is_some_and(|n| n != 0) =>
+                    {
+                        Some(0)
+                    }
                     _ => text.parse().ok(),
                 }
             }
@@ -117,6 +152,7 @@ mod tests {
             kind: OptionKind::Range,
             names: HashMap::from([("use_percentage_option".into(), -1), ("disabled".into(), 0)]),
             range: Some((1, 360)),
+            default: None,
         };
         assert_eq!(option.number(&value("use_percentage_option")), Some(-1));
         assert_eq!(option.number(&value("Use_Percentage_Option")), Some(-1));
@@ -126,6 +162,27 @@ mod tests {
         assert_eq!(option.number(&value("high")), Some(360));
         assert_eq!(option.number(&value("something")), None);
         assert_eq!(option.number(&value("true")), None);
+    }
+
+    #[test]
+    fn test_true_and_false_on_a_range_from_0() {
+        let option = OptionValues {
+            kind: OptionKind::Range,
+            names: HashMap::new(),
+            range: Some((0, 10)),
+            default: Some(OptionDefault::Number(8)),
+        };
+        for (raw, n) in [
+            ("true", 8),
+            ("on", 8),
+            ("Yes", 8),
+            ("false", 0),
+            ("off", 0),
+            ("no", 0),
+            ("default", 8),
+        ] {
+            assert_eq!(option.number(&value(raw)), Some(n), "{raw}");
+        }
     }
 
     #[test]
@@ -140,6 +197,7 @@ mod tests {
                 ("true".into(), 1),
             ]),
             range: None,
+            default: None,
         };
         assert_eq!(option.number(&value("true")), Some(1));
         assert_eq!(option.number(&value("Full")), Some(1));
@@ -155,6 +213,7 @@ mod tests {
             kind: OptionKind::Toggle,
             names: HashMap::new(),
             range: None,
+            default: None,
         };
         assert_eq!(option.number(&value("true")), Some(1));
         assert_eq!(option.number(&value("on")), Some(1));

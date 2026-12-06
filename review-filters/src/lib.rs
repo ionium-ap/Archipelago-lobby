@@ -8,12 +8,13 @@ use saphyr::{LoadableYamlNode, YamlOwned as Value};
 use serde::{Deserialize, Serialize};
 
 pub mod builtin;
+pub mod expr;
 pub mod options;
 pub mod rules;
 pub mod triggers;
 
 pub use builtin::{BuiltinRule, RoomYaml, builtin_rules};
-pub use options::{GameOptions, OptionDefinitions, OptionKind, OptionValues};
+pub use options::{GameOptions, OptionDefault, OptionDefinitions, OptionKind, OptionValues};
 pub use rules::{Outcome, Predicate, Rule, RuleCheck, Severity};
 
 pub const MAX_NAME_LEN: usize = 200;
@@ -140,6 +141,9 @@ fn validate_conditions(predicate: &Predicate, conditions: &mut usize) -> Result<
             Ok(())
         }
         Predicate::Not { predicate } => validate_conditions(predicate, conditions),
+        Predicate::Expression { expression } => expr::parse(expression)
+            .map(|_| ())
+            .map_err(|e| format!("Invalid expression: {e}")),
     }
 }
 
@@ -567,6 +571,7 @@ B:
             kind: OptionKind::Range,
             names: names.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
             range: Some(range),
+            default: None,
         };
         let options = GameOptions::from([
             (
@@ -588,6 +593,7 @@ B:
                     ]
                     .into(),
                     range: None,
+                    default: None,
                 },
             ),
             (
@@ -596,6 +602,7 @@ B:
                     kind: OptionKind::Toggle,
                     names: Default::default(),
                     range: None,
+                    default: None,
                 },
             ),
         ]);
@@ -702,6 +709,83 @@ B:
             "game: Lego\nLego:\n  death_link: off\n",
             &options
         ));
+    }
+
+    #[test]
+    fn test_expression_filters() {
+        let filter = filter_with_then(
+            r#"{"type": "expression", "expression": "minikit_goal_amount * 2 < 0"}"#,
+        );
+        assert_eq!(filter.validate(), Ok(()));
+        let options = lego_options();
+        assert!(flagged(
+            &filter,
+            "game: Lego\nLego:\n  minikit_goal_amount: use_percentage_option\n",
+            &options
+        ));
+        assert!(!flagged(
+            &filter,
+            "game: Lego\nLego:\n  minikit_goal_amount: 5\n",
+            &options
+        ));
+
+        let bad = filter_with_then(r#"{"type": "expression", "expression": "a + b"}"#);
+        assert!(bad.validate().unwrap_err().contains("needs a comparison"));
+
+        // Dividing by what could be 0 is reported on the YAML
+        let divide = filter_with_then(
+            r#"{"type": "expression", "expression": "10 / complete_levels_goal_amount_percentage > 1"}"#,
+        );
+        let filters = [custom("1", &divide)];
+        let yaml = "game: Lego\nLego:\n  complete_levels_goal_amount_percentage: disabled\n";
+        let eval = evaluate_yaml(yaml, "Lego", "P1", &filters, &options, &[]);
+        assert_eq!(eval.flags[0].outcome, Outcome::Error);
+    }
+
+    #[test]
+    fn test_conditions_that_cant_be_evaluated_in_groups() {
+        let options = lego_options();
+        let yaml = "game: Lego\nLego:\n  complete_levels_goal_amount_percentage: disabled\n";
+        let broken = r#"{"type": "expression", "expression": "10 / complete_levels_goal_amount_percentage > 1"}"#;
+        let holds = r#"{"type": "expression", "expression": "1 > 0"}"#;
+        let fails = r#"{"type": "expression", "expression": "0 > 1"}"#;
+        let outcome = |then: String| {
+            let filter = filter_with_then(&then);
+            let filters = [custom("1", &filter)];
+            let eval = evaluate_yaml(yaml, "Lego", "P1", &filters, &options, &[]);
+            eval.flags.first().map(|f| f.outcome.clone())
+        };
+        for (group, a, b, expected) in [
+            ("or", broken, holds, Some(Outcome::Fail)),
+            ("or", holds, broken, Some(Outcome::Fail)),
+            ("or", broken, fails, Some(Outcome::Error)),
+            ("and", broken, fails, None),
+            ("and", fails, broken, None),
+            ("and", broken, holds, Some(Outcome::Error)),
+        ] {
+            let then = format!(r#"{{"type": "{group}", "predicates": [{a}, {b}]}}"#);
+            assert_eq!(outcome(then), expected, "{group} {a} {b}");
+        }
+        let at_least = |count: usize| {
+            outcome(format!(
+                r#"{{"type": "at_least", "count": {count}, "predicates": [{holds}, {broken}, {fails}]}}"#
+            ))
+        };
+        assert_eq!(at_least(1), Some(Outcome::Fail));
+        assert_eq!(at_least(2), Some(Outcome::Error));
+        assert_eq!(at_least(3), None);
+
+        // A trigger that can't be evaluated matters when the YAML would be flagged
+        let with_trigger = |then: &str| {
+            let filter = filter(&format!(
+                r#"{{"name": "x", "when": {broken}, "then": {then}, "severity": "info"}}"#
+            ));
+            let filters = [custom("1", &filter)];
+            let eval = evaluate_yaml(yaml, "Lego", "P1", &filters, &options, &[]);
+            eval.flags.first().map(|f| f.outcome.clone())
+        };
+        assert_eq!(with_trigger(fails), None);
+        assert_eq!(with_trigger(holds), Some(Outcome::Error));
     }
 
     #[test]

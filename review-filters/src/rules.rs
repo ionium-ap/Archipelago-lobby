@@ -64,6 +64,10 @@ pub enum Predicate {
         count: usize,
         predicates: Vec<Predicate>,
     },
+    /// Arithmetic over options, see `crate::expr`
+    Expression {
+        expression: String,
+    },
 }
 
 impl Predicate {
@@ -97,6 +101,9 @@ impl Predicate {
                 Ok(())
             }
             Predicate::Not { predicate } => predicate.validate(),
+            Predicate::Expression { expression } => crate::expr::parse(expression)
+                .map(|_| ())
+                .map_err(|_| "Invalid expression"),
             Predicate::AtLeast { count, predicates } => {
                 if *count == 0 {
                     return Err("AtLeast count must be greater than 0");
@@ -179,7 +186,7 @@ fn yaml_value_as_string(val: &Value) -> String {
     crate::yaml_value_as_string(val).unwrap_or_default()
 }
 
-fn yaml_value_as_i64(val: &Value) -> Option<i64> {
+pub(crate) fn yaml_value_as_i64(val: &Value) -> Option<i64> {
     if let Some(i) = val.as_integer() {
         return Some(i);
     }
@@ -220,7 +227,7 @@ fn cached_regex(pattern: &str) -> Result<Regex> {
 
 /// `any_case` reads them as Archipelago reads an option's values, in any case. Other values,
 /// which may be free text, are only random in lowercase.
-fn parse_random(val: &Value, any_case: bool) -> Option<Option<(i64, i64)>> {
+pub(crate) fn parse_random(val: &Value, any_case: bool) -> Option<Option<(i64, i64)>> {
     let s = val.as_str()?;
     let s = if any_case {
         s.to_lowercase()
@@ -449,34 +456,59 @@ pub fn evaluate_predicate(
                 }
             }
         }
+        // A condition that can't be evaluated only matters when the others don't settle it,
+        // whatever order they're in
         Predicate::And { predicates } => {
+            let mut error = None;
             for p in predicates {
-                if !evaluate_predicate(p, game_yaml, options)? {
-                    return Ok(false);
+                match evaluate_predicate(p, game_yaml, options) {
+                    Ok(false) => return Ok(false),
+                    Ok(true) => {}
+                    Err(e) => error = error.or(Some(e)),
                 }
             }
-            Ok(true)
+            error.map_or(Ok(true), Err)
         }
         Predicate::Or { predicates } => {
+            let mut error = None;
             for p in predicates {
-                if evaluate_predicate(p, game_yaml, options)? {
-                    return Ok(true);
+                match evaluate_predicate(p, game_yaml, options) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(e) => error = error.or(Some(e)),
                 }
             }
-            Ok(false)
+            error.map_or(Ok(false), Err)
         }
         Predicate::Not { predicate } => Ok(!evaluate_predicate(predicate, game_yaml, options)?),
+        Predicate::Expression { expression } => {
+            let condition = crate::expr::parse(expression).map_err(|e| anyhow::anyhow!(e))?;
+            crate::expr::evaluate(&condition, game_yaml, options)
+        }
         Predicate::AtLeast { count, predicates } => {
             let mut matched = 0;
+            let mut unknown = 0;
+            let mut error = None;
             for p in predicates {
-                if evaluate_predicate(p, game_yaml, options)? {
-                    matched += 1;
-                    if matched >= *count {
-                        return Ok(true);
+                match evaluate_predicate(p, game_yaml, options) {
+                    Ok(true) => {
+                        matched += 1;
+                        if matched >= *count {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        unknown += 1;
+                        error = error.or(Some(e));
                     }
                 }
             }
-            Ok(false)
+            // Unless enough of them matching depends on the ones that can't be evaluated
+            match error {
+                Some(e) if matched + unknown >= *count => Err(e),
+                _ => Ok(false),
+            }
         }
     }
 }
@@ -502,20 +534,27 @@ pub fn evaluate_rule(
         );
     };
 
-    if let Some(ref when) = rule.when {
-        match evaluate_predicate(when, game_yaml, options) {
-            Ok(true) => {}
-            Ok(false) => return rule.result(Outcome::Skipped, None),
-            Err(e) => {
-                return rule.result(
-                    Outcome::Error,
-                    Some(format!("Error evaluating condition: {}", e)),
-                );
-            }
-        }
+    let when = match &rule.when {
+        Some(when) => evaluate_predicate(when, game_yaml, options),
+        None => Ok(true),
+    };
+    if let Ok(false) = when {
+        return rule.result(Outcome::Skipped, None);
     }
 
-    match evaluate_predicate(&rule.then, game_yaml, options) {
+    let then = evaluate_predicate(&rule.then, game_yaml, options);
+    // A trigger that can't be evaluated only matters when the YAML would be flagged
+    if let Err(e) = when {
+        return match then {
+            Ok(false) => rule.result(Outcome::Pass, None),
+            _ => rule.result(
+                Outcome::Error,
+                Some(format!("Error evaluating condition: {}", e)),
+            ),
+        };
+    }
+
+    match then {
         Ok(true) => rule.result(Outcome::Fail, None),
         Ok(false) => rule.result(Outcome::Pass, None),
         Err(e) => rule.result(
