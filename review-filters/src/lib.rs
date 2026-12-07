@@ -275,25 +275,24 @@ pub struct YamlEvaluation {
     pub parse_error: Option<String>,
 }
 
-/// The games a YAML can roll: the `game` key, or the keys with a weight in it
+/// The games a YAML can roll, once each: Archipelago rolls `game` like any other choice, so it
+/// can be a name, weights, or a list to pick from (see `triggers::possible_choices`)
 pub fn extract_game_names(yaml: &Value) -> Vec<String> {
     let Some(game_val) = yaml.as_mapping_get("game") else {
         return vec![];
     };
 
-    if let Some(name) = game_val.as_str() {
-        return vec![name.to_string()];
+    let mut games: Vec<String> = Vec::new();
+    for name in triggers::possible_choices(game_val)
+        .into_iter()
+        .filter_map(Value::as_str)
+    {
+        if !games.iter().any(|game| game == name) {
+            games.push(name.to_string());
+        }
     }
 
-    if let Some(map) = game_val.as_mapping() {
-        return map
-            .iter()
-            .filter(|(_, weight)| weight.as_integer().unwrap_or(0) != 0)
-            .filter_map(|(key, _)| key.as_str().map(|s| s.to_string()))
-            .collect();
-    }
-
-    vec![]
+    games
 }
 
 /// Evaluates filters on a YAML, after applying its triggers. `fallback_game` is used when the
@@ -531,6 +530,27 @@ B:
         assert_eq!(eval.games, vec!["A", "B"]);
         assert_eq!(eval.flags.len(), 1);
         assert_eq!(eval.flags[0].game.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn test_game_names_are_every_game_archipelago_could_roll() {
+        let games = |game: &str| {
+            let raw = format!("name: P1\ngame:{game}\n");
+            let yaml = Value::load_from_str(&raw).unwrap().remove(0);
+            extract_game_names(&yaml)
+        };
+
+        assert_eq!(games(" A"), vec!["A"]);
+        // Weights go through Python's `int()`: decimals are cut down, text and `true` are read
+        assert_eq!(
+            games("\n  A: 2.5\n  B: 0.5\n  C: '3'\n  D: true\n  E: 0\n  F: -1\n  G: '1.5'"),
+            vec!["A", "C", "D"]
+        );
+        // YAML 1.1 booleans, which Archipelago reads
+        assert_eq!(games("\n  A: on\n  B: off"), vec!["A"]);
+        // A list is picked from at random
+        assert_eq!(games(" [A, B, A]"), vec!["A", "B"]);
+        assert_eq!(games("\n  - A\n  - B"), vec!["A", "B"]);
     }
 
     #[test]
