@@ -1,11 +1,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::Result;
 use regex::{Regex, RegexBuilder};
 use saphyr::YamlOwned as Value;
 use serde::{Deserialize, Serialize};
 
+use crate::expr::Condition;
 use crate::options::{GameOptions, OptionKind, OptionValues};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -222,6 +224,31 @@ fn cached_regex(pattern: &str) -> Result<Regex> {
         }
         cache.insert(pattern.to_string(), re.clone());
         Ok(re)
+    })
+}
+
+thread_local! {
+    // Shared, as copying a parsed expression costs about as much as parsing it
+    static EXPRESSION_CACHE: RefCell<HashMap<String, Arc<Condition>>> =
+        RefCell::new(HashMap::new());
+}
+
+const EXPRESSION_CACHE_MAX_ENTRIES: usize = 256;
+
+/// An expression parsed once for every YAML a filter is evaluated on, like `cached_regex`.
+/// Past the cache's size, it's parsed each time, as if there were no cache.
+fn cached_expression(expression: &str) -> Result<Arc<Condition>> {
+    EXPRESSION_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(condition) = cache.get(expression) {
+            return Ok(condition.clone());
+        }
+        let condition = Arc::new(crate::expr::parse(expression).map_err(|e| anyhow::anyhow!(e))?);
+        if cache.len() >= EXPRESSION_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(expression.to_string(), condition.clone());
+        Ok(condition)
     })
 }
 
@@ -482,7 +509,7 @@ pub fn evaluate_predicate(
         }
         Predicate::Not { predicate } => Ok(!evaluate_predicate(predicate, game_yaml, options)?),
         Predicate::Expression { expression } => {
-            let condition = crate::expr::parse(expression).map_err(|e| anyhow::anyhow!(e))?;
+            let condition = cached_expression(expression)?;
             crate::expr::evaluate(&condition, game_yaml, options)
         }
         Predicate::AtLeast { count, predicates } => {
@@ -1644,5 +1671,22 @@ mod tests {
         };
         let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn test_expressions_are_parsed_once() {
+        let first = cached_expression("a + b > 1").unwrap();
+        let again = cached_expression("a + b > 1").unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cached_expression("a + b > 2").unwrap()
+        ));
+
+        // One that can't be parsed says why, each time
+        for _ in 0..2 {
+            let error = cached_expression("a + b").unwrap_err();
+            assert!(error.to_string().contains("needs a comparison"));
+        }
     }
 }
