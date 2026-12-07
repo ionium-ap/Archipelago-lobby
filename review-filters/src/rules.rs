@@ -1,10 +1,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::Result;
 use regex::{Regex, RegexBuilder};
 use saphyr::YamlOwned as Value;
 use serde::{Deserialize, Serialize};
+
+use crate::expr::Condition;
+use crate::options::{GameOptions, OptionKind, OptionValues};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +66,10 @@ pub enum Predicate {
         count: usize,
         predicates: Vec<Predicate>,
     },
+    /// Arithmetic over options, see `crate::expr`
+    Expression {
+        expression: String,
+    },
 }
 
 impl Predicate {
@@ -95,6 +103,9 @@ impl Predicate {
                 Ok(())
             }
             Predicate::Not { predicate } => predicate.validate(),
+            Predicate::Expression { expression } => crate::expr::parse(expression)
+                .map(|_| ())
+                .map_err(|_| "Invalid expression"),
             Predicate::AtLeast { count, predicates } => {
                 if *count == 0 {
                     return Err("AtLeast count must be greater than 0");
@@ -177,7 +188,7 @@ fn yaml_value_as_string(val: &Value) -> String {
     crate::yaml_value_as_string(val).unwrap_or_default()
 }
 
-fn yaml_value_as_i64(val: &Value) -> Option<i64> {
+pub(crate) fn yaml_value_as_i64(val: &Value) -> Option<i64> {
     if let Some(i) = val.as_integer() {
         return Some(i);
     }
@@ -216,8 +227,41 @@ fn cached_regex(pattern: &str) -> Result<Regex> {
     })
 }
 
-fn parse_random(val: &Value) -> Option<Option<(i64, i64)>> {
+thread_local! {
+    // Shared, as copying a parsed expression costs about as much as parsing it
+    static EXPRESSION_CACHE: RefCell<HashMap<String, Arc<Condition>>> =
+        RefCell::new(HashMap::new());
+}
+
+const EXPRESSION_CACHE_MAX_ENTRIES: usize = 256;
+
+/// An expression parsed once for every YAML a filter is evaluated on, like `cached_regex`.
+/// Past the cache's size, it's parsed each time, as if there were no cache.
+fn cached_expression(expression: &str) -> Result<Arc<Condition>> {
+    EXPRESSION_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(condition) = cache.get(expression) {
+            return Ok(condition.clone());
+        }
+        let condition = Arc::new(crate::expr::parse(expression).map_err(|e| anyhow::anyhow!(e))?);
+        if cache.len() >= EXPRESSION_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(expression.to_string(), condition.clone());
+        Ok(condition)
+    })
+}
+
+/// `any_case` reads them as Archipelago reads an option's values, in any case. Other values,
+/// which may be free text, are only random in lowercase.
+pub(crate) fn parse_random(val: &Value, any_case: bool) -> Option<Option<(i64, i64)>> {
     let s = val.as_str()?;
+    let s = if any_case {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    };
+    let s = s.as_str();
     match s {
         "random" | "random-low" | "random-middle" | "random-high" => return Some(None),
         _ => {}
@@ -236,16 +280,30 @@ fn parse_random(val: &Value) -> Option<Option<(i64, i64)>> {
     None
 }
 
-fn check_random(bounds: Option<(i64, i64)>, check: &RuleCheck) -> bool {
+/// The number a filter's value stands for
+fn filter_number(value: &str, option: Option<&OptionValues>) -> Option<i64> {
+    match option {
+        Some(option) => option.number_of_text(value),
+        None => value.parse::<i64>().ok(),
+    }
+}
+
+fn check_random(
+    bounds: Option<(i64, i64)>,
+    check: &RuleCheck,
+    option: Option<&OptionValues>,
+) -> bool {
     let Some((min, max)) = bounds else {
         return true;
     };
     match check {
         RuleCheck::Truthy => min != 0 || max != 0,
         RuleCheck::NotTruthy => min <= 0 && max >= 0,
-        RuleCheck::Equals { value } => value.parse::<i64>().is_ok_and(|v| v >= min && v <= max),
+        RuleCheck::Equals { value } => {
+            filter_number(value, option).is_some_and(|v| v >= min && v <= max)
+        }
         RuleCheck::NotEquals { value } => {
-            value.parse::<i64>().is_ok_and(|v| min != max || v != min)
+            filter_number(value, option).is_some_and(|v| min != max || v != min)
         }
         RuleCheck::GreaterThan { value } => max > *value,
         RuleCheck::LessThan { value } => min < *value,
@@ -270,21 +328,58 @@ fn evaluate_count_check(count: i64, check: &RuleCheck) -> Result<bool> {
     }
 }
 
-fn check_single_value(val: &Value, check: &RuleCheck) -> Result<bool> {
-    if let Some(bounds) = parse_random(val) {
-        return Ok(check_random(bounds, check));
+/// Whether a value of the YAML is the filter's value: as written, or as the numbers they stand
+/// for when the option's values are known
+fn value_equals(val: &Value, value: &str, option: Option<&OptionValues>) -> bool {
+    if yaml_value_as_string(val) == value {
+        return true;
+    }
+    let Some(option) = option else {
+        return false;
+    };
+    match (option.number(val), option.number_of_text(value)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn check_single_value(
+    val: &Value,
+    check: &RuleCheck,
+    option: Option<&OptionValues>,
+) -> Result<bool> {
+    if let Some(bounds) = parse_random(val, option.is_some()) {
+        return Ok(check_random(bounds, check, option));
     }
 
+    // The number the value stands for, as the option reads it when it's known
+    let number = || match option {
+        Some(option) => option.number(val),
+        None => yaml_value_as_i64(val),
+    };
+
     match check {
-        RuleCheck::Truthy => Ok(is_trueish(val)),
-        RuleCheck::NotTruthy => Ok(!is_trueish(val)),
-        RuleCheck::Equals { value } => Ok(yaml_value_as_string(val) == *value),
-        RuleCheck::NotEquals { value } => Ok(yaml_value_as_string(val) != *value),
-        RuleCheck::GreaterThan { value } => Ok(yaml_value_as_i64(val).is_some_and(|v| v > *value)),
-        RuleCheck::LessThan { value } => Ok(yaml_value_as_i64(val).is_some_and(|v| v < *value)),
-        RuleCheck::Range { min, max } => {
-            Ok(yaml_value_as_i64(val).is_some_and(|v| v >= *min && v <= *max))
+        RuleCheck::Truthy | RuleCheck::NotTruthy => {
+            // A name's number doesn't say whether it's on: a choice's 0 isn't always its "off"
+            // (`dungeon_counters: on` is 0), and a range's names are often off with a number
+            // that isn't 0 (`quest_locations: none` is -1). Names keep being read as names.
+            let named = val.as_str().is_some_and(|text| {
+                option.is_some_and(|o| o.names.contains_key(&text.trim().to_lowercase()))
+            });
+            let truthy = match option
+                .filter(|o| o.kind != OptionKind::Choice && !named)
+                .and_then(|o| o.number(val))
+            {
+                Some(n) => n != 0,
+                None => is_trueish(val),
+            };
+            Ok(truthy == matches!(check, RuleCheck::Truthy))
         }
+        RuleCheck::Equals { value } => Ok(value_equals(val, value, option)),
+        RuleCheck::NotEquals { value } => Ok(!value_equals(val, value, option)),
+        RuleCheck::GreaterThan { value } => Ok(number().is_some_and(|v| v > *value)),
+        RuleCheck::LessThan { value } => Ok(number().is_some_and(|v| v < *value)),
+        RuleCheck::Range { min, max } => Ok(number().is_some_and(|v| v >= *min && v <= *max)),
         RuleCheck::Regex { pattern } => {
             let re = cached_regex(pattern)?;
             Ok(re.is_match(&yaml_value_as_string(val)))
@@ -319,7 +414,7 @@ fn check_single_value(val: &Value, check: &RuleCheck) -> Result<bool> {
     }
 }
 
-fn evaluate_check(val: &Value, check: &RuleCheck) -> Result<bool> {
+fn evaluate_check(val: &Value, check: &RuleCheck, option: Option<&OptionValues>) -> Result<bool> {
     if let RuleCheck::Count { check: inner } = check {
         let count = if let Some(seq) = val.as_sequence() {
             seq.len() as i64
@@ -346,7 +441,7 @@ fn evaluate_check(val: &Value, check: &RuleCheck) -> Result<bool> {
                         if w == 0 {
                             continue;
                         }
-                        if check_single_value(key, check)? {
+                        if check_single_value(key, check, option)? {
                             return Ok(true);
                         }
                     }
@@ -356,60 +451,103 @@ fn evaluate_check(val: &Value, check: &RuleCheck) -> Result<bool> {
         }
     }
 
-    check_single_value(val, check)
+    check_single_value(val, check, option)
 }
 
-pub fn evaluate_predicate(predicate: &Predicate, game_yaml: &Value) -> Result<bool> {
+/// Evaluates a predicate on the section of a game. `options` are the game's options, which
+/// a check of an option (a path without a `.`) compares values with.
+pub fn evaluate_predicate(
+    predicate: &Predicate,
+    game_yaml: &Value,
+    options: Option<&GameOptions>,
+) -> Result<bool> {
     match predicate {
-        Predicate::Check { path, check } => match check {
-            RuleCheck::Exists => Ok(navigate_path(game_yaml, path).is_some()),
-            RuleCheck::NotExists => Ok(navigate_path(game_yaml, path).is_none()),
-            RuleCheck::NotContains { .. } => {
-                let Some(val) = navigate_path(game_yaml, path) else {
-                    return Ok(true); // path missing = not contained = alert
-                };
-                evaluate_check(val, check)
-            }
-            _ => {
-                let Some(val) = navigate_path(game_yaml, path) else {
-                    return Ok(false);
-                };
-                evaluate_check(val, check)
-            }
-        },
-        Predicate::And { predicates } => {
-            for p in predicates {
-                if !evaluate_predicate(p, game_yaml)? {
-                    return Ok(false);
+        Predicate::Check { path, check } => {
+            let option = options
+                .filter(|_| !path.contains('.'))
+                .and_then(|options| options.get(path));
+            match check {
+                RuleCheck::Exists => Ok(navigate_path(game_yaml, path).is_some()),
+                RuleCheck::NotExists => Ok(navigate_path(game_yaml, path).is_none()),
+                RuleCheck::NotContains { .. } => {
+                    let Some(val) = navigate_path(game_yaml, path) else {
+                        return Ok(true); // path missing = not contained = alert
+                    };
+                    evaluate_check(val, check, option)
+                }
+                _ => {
+                    let Some(val) = navigate_path(game_yaml, path) else {
+                        return Ok(false);
+                    };
+                    evaluate_check(val, check, option)
                 }
             }
-            Ok(true)
+        }
+        // A condition that can't be evaluated only matters when the others don't settle it,
+        // whatever order they're in
+        Predicate::And { predicates } => {
+            let mut error = None;
+            for p in predicates {
+                match evaluate_predicate(p, game_yaml, options) {
+                    Ok(false) => return Ok(false),
+                    Ok(true) => {}
+                    Err(e) => error = error.or(Some(e)),
+                }
+            }
+            error.map_or(Ok(true), Err)
         }
         Predicate::Or { predicates } => {
+            let mut error = None;
             for p in predicates {
-                if evaluate_predicate(p, game_yaml)? {
-                    return Ok(true);
+                match evaluate_predicate(p, game_yaml, options) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(e) => error = error.or(Some(e)),
                 }
             }
-            Ok(false)
+            error.map_or(Ok(false), Err)
         }
-        Predicate::Not { predicate } => Ok(!evaluate_predicate(predicate, game_yaml)?),
+        Predicate::Not { predicate } => Ok(!evaluate_predicate(predicate, game_yaml, options)?),
+        Predicate::Expression { expression } => {
+            let condition = cached_expression(expression)?;
+            crate::expr::evaluate(&condition, game_yaml, options)
+        }
         Predicate::AtLeast { count, predicates } => {
             let mut matched = 0;
+            let mut unknown = 0;
+            let mut error = None;
             for p in predicates {
-                if evaluate_predicate(p, game_yaml)? {
-                    matched += 1;
-                    if matched >= *count {
-                        return Ok(true);
+                match evaluate_predicate(p, game_yaml, options) {
+                    Ok(true) => {
+                        matched += 1;
+                        if matched >= *count {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        unknown += 1;
+                        error = error.or(Some(e));
                     }
                 }
             }
-            Ok(false)
+            // Unless enough of them matching depends on the ones that can't be evaluated
+            match error {
+                Some(e) if matched + unknown >= *count => Err(e),
+                _ => Ok(false),
+            }
         }
     }
 }
 
-pub fn evaluate_rule(rule: &Rule, yaml: &Value, game_name: &str) -> RuleResult {
+/// Evaluates a rule on the section of `game_name` in a YAML. `options` are that game's
+/// options, see `evaluate_predicate`.
+pub fn evaluate_rule(
+    rule: &Rule,
+    yaml: &Value,
+    game_name: &str,
+    options: Option<&GameOptions>,
+) -> RuleResult {
     if let Some(ref game_filter) = rule.game
         && game_filter != game_name
     {
@@ -423,20 +561,27 @@ pub fn evaluate_rule(rule: &Rule, yaml: &Value, game_name: &str) -> RuleResult {
         );
     };
 
-    if let Some(ref when) = rule.when {
-        match evaluate_predicate(when, game_yaml) {
-            Ok(true) => {}
-            Ok(false) => return rule.result(Outcome::Skipped, None),
-            Err(e) => {
-                return rule.result(
-                    Outcome::Error,
-                    Some(format!("Error evaluating condition: {}", e)),
-                );
-            }
-        }
+    let when = match &rule.when {
+        Some(when) => evaluate_predicate(when, game_yaml, options),
+        None => Ok(true),
+    };
+    if let Ok(false) = when {
+        return rule.result(Outcome::Skipped, None);
     }
 
-    match evaluate_predicate(&rule.then, game_yaml) {
+    let then = evaluate_predicate(&rule.then, game_yaml, options);
+    // A trigger that can't be evaluated only matters when the YAML would be flagged
+    if let Err(e) = when {
+        return match then {
+            Ok(false) => rule.result(Outcome::Pass, None),
+            _ => rule.result(
+                Outcome::Error,
+                Some(format!("Error evaluating condition: {}", e)),
+            ),
+        };
+    }
+
+    match then {
         Ok(true) => rule.result(Outcome::Fail, None),
         Ok(false) => rule.result(Outcome::Pass, None),
         Err(e) => rule.result(
@@ -472,7 +617,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -489,7 +634,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -506,7 +651,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -523,7 +668,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -540,7 +685,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -559,7 +704,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -578,7 +723,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -595,7 +740,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -612,7 +757,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -629,7 +774,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -646,7 +791,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -665,7 +810,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -684,7 +829,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -703,7 +848,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -722,7 +867,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -741,7 +886,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -760,7 +905,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -779,7 +924,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -798,7 +943,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -815,7 +960,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -832,7 +977,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -851,7 +996,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -876,7 +1021,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -901,7 +1046,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -920,7 +1065,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -940,7 +1085,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -960,7 +1105,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Skipped);
     }
 
@@ -977,7 +1122,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Pokemon Emerald");
+        let result = evaluate_rule(&rule, &yaml, "Pokemon Emerald", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -994,7 +1139,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Tunic");
+        let result = evaluate_rule(&rule, &yaml, "Tunic", None);
         assert_eq!(result.outcome, Outcome::Skipped);
     }
 
@@ -1011,7 +1156,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1062,7 +1207,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1080,7 +1225,7 @@ mod tests {
                 },
                 severity: Severity::Error,
             };
-            let result = evaluate_rule(&rule, &yaml, "Test");
+            let result = evaluate_rule(&rule, &yaml, "Test", None);
             assert_eq!(
                 result.outcome,
                 Outcome::Fail,
@@ -1102,7 +1247,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1119,7 +1264,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1136,7 +1281,7 @@ mod tests {
             },
             severity: Severity::Error,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1154,7 +1299,7 @@ mod tests {
             severity: Severity::Error,
         };
         assert_eq!(
-            evaluate_rule(&in_range, &yaml, "Test").outcome,
+            evaluate_rule(&in_range, &yaml, "Test", None).outcome,
             Outcome::Fail
         );
 
@@ -1169,7 +1314,7 @@ mod tests {
             severity: Severity::Error,
         };
         assert_eq!(
-            evaluate_rule(&out_of_range, &yaml, "Test").outcome,
+            evaluate_rule(&out_of_range, &yaml, "Test", None).outcome,
             Outcome::Pass
         );
     }
@@ -1188,7 +1333,7 @@ mod tests {
             severity: Severity::Error,
         };
         assert_eq!(
-            evaluate_rule(&truthy_rule, &yaml, "Test").outcome,
+            evaluate_rule(&truthy_rule, &yaml, "Test", None).outcome,
             Outcome::Fail
         );
 
@@ -1203,7 +1348,7 @@ mod tests {
             severity: Severity::Error,
         };
         assert_eq!(
-            evaluate_rule(&not_truthy_rule, &yaml, "Test").outcome,
+            evaluate_rule(&not_truthy_rule, &yaml, "Test", None).outcome,
             Outcome::Fail
         );
     }
@@ -1223,7 +1368,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1242,7 +1387,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1261,7 +1406,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1280,7 +1425,7 @@ mod tests {
             },
             severity: Severity::Info,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1312,7 +1457,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1344,7 +1489,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1378,7 +1523,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1400,7 +1545,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1421,7 +1566,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1442,7 +1587,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1463,7 +1608,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1484,7 +1629,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -1505,7 +1650,7 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -1524,7 +1669,24 @@ mod tests {
             },
             severity: Severity::Warning,
         };
-        let result = evaluate_rule(&rule, &yaml, "Test");
+        let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn test_expressions_are_parsed_once() {
+        let first = cached_expression("a + b > 1").unwrap();
+        let again = cached_expression("a + b > 1").unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cached_expression("a + b > 2").unwrap()
+        ));
+
+        // One that can't be parsed says why, each time
+        for _ in 0..2 {
+            let error = cached_expression("a + b").unwrap_err();
+            assert!(error.to_string().contains("needs a comparison"));
+        }
     }
 }

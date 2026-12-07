@@ -8,10 +8,13 @@ use saphyr::{LoadableYamlNode, YamlOwned as Value};
 use serde::{Deserialize, Serialize};
 
 pub mod builtin;
+pub mod expr;
+pub mod options;
 pub mod rules;
 pub mod triggers;
 
 pub use builtin::{BuiltinRule, RoomYaml, builtin_rules};
+pub use options::{GameOptions, OptionDefault, OptionDefinitions, OptionKind, OptionValues};
 pub use rules::{Outcome, Predicate, Rule, RuleCheck, Severity};
 
 pub const MAX_NAME_LEN: usize = 200;
@@ -138,6 +141,9 @@ fn validate_conditions(predicate: &Predicate, conditions: &mut usize) -> Result<
             Ok(())
         }
         Predicate::Not { predicate } => validate_conditions(predicate, conditions),
+        Predicate::Expression { expression } => expr::parse(expression)
+            .map(|_| ())
+            .map_err(|e| format!("Invalid expression: {e}")),
     }
 }
 
@@ -269,69 +275,127 @@ pub struct YamlEvaluation {
     pub parse_error: Option<String>,
 }
 
-/// The games a YAML can roll: the `game` key, or the keys with a weight in it
+/// The games a YAML can roll, once each: Archipelago rolls `game` like any other choice, so it
+/// can be a name, weights, or a list to pick from (see `triggers::possible_choices`)
 pub fn extract_game_names(yaml: &Value) -> Vec<String> {
     let Some(game_val) = yaml.as_mapping_get("game") else {
         return vec![];
     };
 
-    if let Some(name) = game_val.as_str() {
-        return vec![name.to_string()];
+    let mut games: Vec<String> = Vec::new();
+    for name in triggers::possible_choices(game_val)
+        .into_iter()
+        .filter_map(Value::as_str)
+    {
+        if !games.iter().any(|game| game == name) {
+            games.push(name.to_string());
+        }
     }
 
-    if let Some(map) = game_val.as_mapping() {
-        return map
-            .iter()
-            .filter(|(_, weight)| weight.as_integer().unwrap_or(0) != 0)
-            .filter_map(|(key, _)| key.as_str().map(|s| s.to_string()))
-            .collect();
-    }
-
-    vec![]
+    games
 }
 
-/// Evaluates filters on a YAML, after applying its triggers. `fallback_game` is used when the
-/// YAML doesn't say which games it can roll. `room_yamls` are the players of the room, for the
-/// builtins that look at the whole room.
+/// A YAML read, with its triggers applied, for filters to be evaluated on, see
+/// [`prepare_yaml`]. Reading a YAML is most of the work of evaluating filters on it, and
+/// preparing it first tells which games need their options before it's evaluated.
+pub struct PreparedYaml {
+    /// The games filters are evaluated for
+    games: Vec<String>,
+    /// The YAML with its triggers applied, or why it couldn't be read
+    resolved: Result<Value, String>,
+}
+
+impl PreparedYaml {
+    /// The games filters are evaluated for, whose options they compare values with. None when
+    /// the YAML couldn't be read, as no filter is evaluated then.
+    pub fn games(&self) -> &[String] {
+        match self.resolved {
+            Ok(_) => &self.games,
+            Err(_) => &[],
+        }
+    }
+}
+
+/// Reads a YAML and applies its triggers. `fallback_game` is used when the YAML doesn't say
+/// which games it can roll.
+pub fn prepare_yaml(content: &str, fallback_game: &str) -> PreparedYaml {
+    let unreadable = |error: String| PreparedYaml {
+        games: vec![fallback_game.to_string()],
+        resolved: Err(error),
+    };
+    let parsed = match Value::load_from_str(content) {
+        Ok(docs) => docs.into_iter().find(|doc| doc.is_mapping()),
+        Err(e) => return unreadable(e.to_string()),
+    };
+    let Some(yaml) = parsed else {
+        return unreadable("The YAML has no options in it".into());
+    };
+
+    // With the games the triggers could set, and those they could replace
+    let (resolved, mut games) = triggers::resolve_triggers_and_games(&yaml);
+    if games.is_empty() {
+        games.push(fallback_game.to_string());
+    }
+
+    PreparedYaml {
+        games,
+        resolved: Ok(resolved),
+    }
+}
+
+/// Evaluates filters on a YAML, after applying its triggers. See [`prepare_yaml`] and
+/// [`evaluate_prepared`], which this does both of.
 pub fn evaluate_yaml(
     content: &str,
     fallback_game: &str,
     player_name: &str,
     filters: &[ActiveFilter<'_>],
+    options: &OptionDefinitions,
     room_yamls: &[RoomYaml],
 ) -> YamlEvaluation {
-    let parsed = match Value::load_from_str(content) {
-        Ok(docs) => docs.into_iter().find(|doc| doc.is_mapping()),
-        Err(e) => {
+    evaluate_prepared(
+        prepare_yaml(content, fallback_game),
+        player_name,
+        filters,
+        options,
+        room_yamls,
+    )
+}
+
+/// Evaluates filters on a prepared YAML. `options` are those of the games known, which filters
+/// compare values with (see [`options`]). `room_yamls` are the players of the room, for the
+/// builtins that look at the whole room.
+pub fn evaluate_prepared(
+    prepared: PreparedYaml,
+    player_name: &str,
+    filters: &[ActiveFilter<'_>],
+    options: &OptionDefinitions,
+    room_yamls: &[RoomYaml],
+) -> YamlEvaluation {
+    let PreparedYaml { games, resolved } = prepared;
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => {
             return YamlEvaluation {
-                games: vec![fallback_game.to_string()],
+                games,
                 flags: vec![],
-                parse_error: Some(e.to_string()),
+                parse_error: Some(error),
             };
         }
     };
-    let Some(yaml) = parsed else {
-        return YamlEvaluation {
-            games: vec![fallback_game.to_string()],
-            flags: vec![],
-            parse_error: Some("The YAML has no options in it".into()),
-        };
-    };
-
-    let resolved = triggers::resolve_triggers(&yaml);
-
-    let mut games = extract_game_names(&resolved);
-    if games.is_empty() {
-        games.push(fallback_game.to_string());
-    }
     let multi_game = games.len() > 1;
 
     let mut flags = Vec::new();
     for game in &games {
+        let game_options = options.get(game).map(|options| options.as_ref());
         for active in filters {
             let result = match active.filter {
-                FilterRef::Custom(filter) => rules::evaluate_rule(&filter.rule, &resolved, game),
-                FilterRef::Builtin(rule) => rule.evaluate(&resolved, game, player_name, room_yamls),
+                FilterRef::Custom(filter) => {
+                    rules::evaluate_rule(&filter.rule, &resolved, game, game_options)
+                }
+                FilterRef::Builtin(rule) => {
+                    rule.evaluate(&resolved, game, game_options, player_name, room_yamls)
+                }
             };
             if !matches!(result.outcome, Outcome::Fail | Outcome::Error) {
                 continue;
@@ -458,7 +522,7 @@ mod tests {
         let f = filter(DEATH_LINK);
         let filters = [custom("1", &f)];
         let yaml = "name: P1\ngame: Test\nTest:\n  death_link: true\n";
-        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &[]);
+        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &OptionDefinitions::new(), &[]);
         assert_eq!(eval.games, vec!["Test"]);
         assert_eq!(eval.flags.len(), 1);
         assert_eq!(eval.flags[0].filter_id, "1");
@@ -466,7 +530,7 @@ mod tests {
         assert!(eval.flags[0].game.is_none());
 
         let yaml = "name: P1\ngame: Test\nTest:\n  death_link: false\n";
-        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &[]);
+        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &OptionDefinitions::new(), &[]);
         assert!(eval.flags.is_empty());
     }
 
@@ -488,7 +552,7 @@ triggers:
       Test:
         death_link: true
 "#;
-        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &[]);
+        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &OptionDefinitions::new(), &[]);
         assert_eq!(eval.flags.len(), 1);
     }
 
@@ -507,10 +571,108 @@ A:
 B:
   death_link: false
 "#;
-        let eval = evaluate_yaml(yaml, "Random", "P1", &filters, &[]);
+        let eval = evaluate_yaml(
+            yaml,
+            "Random",
+            "P1",
+            &filters,
+            &OptionDefinitions::new(),
+            &[],
+        );
         assert_eq!(eval.games, vec!["A", "B"]);
         assert_eq!(eval.flags.len(), 1);
         assert_eq!(eval.flags[0].game.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn test_game_names_are_every_game_archipelago_could_roll() {
+        let games = |game: &str| {
+            let raw = format!("name: P1\ngame:{game}\n");
+            let yaml = Value::load_from_str(&raw).unwrap().remove(0);
+            extract_game_names(&yaml)
+        };
+
+        assert_eq!(games(" A"), vec!["A"]);
+        // Weights go through Python's `int()`: decimals are cut down, text and `true` are read
+        assert_eq!(
+            games("\n  A: 2.5\n  B: 0.5\n  C: '3'\n  D: true\n  E: 0\n  F: -1\n  G: '1.5'"),
+            vec!["A", "C", "D"]
+        );
+        // YAML 1.1 booleans, which Archipelago reads
+        assert_eq!(games("\n  A: on\n  B: off"), vec!["A"]);
+        // A list is picked from at random
+        assert_eq!(games(" [A, B, A]"), vec!["A", "B"]);
+        assert_eq!(games("\n  - A\n  - B"), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn test_prepared_games_are_those_evaluated() {
+        let prepared = prepare_yaml("name: P1\ngame: [A, B]\n", "Fallback");
+        assert_eq!(prepared.games(), ["A", "B"]);
+        // Without a game, the fallback is evaluated
+        let prepared = prepare_yaml("name: P1\n", "Fallback");
+        assert_eq!(prepared.games(), ["Fallback"]);
+        // Nothing is evaluated on a YAML that can't be read, so it needs no options, though
+        // the page shows the fallback as its game
+        let prepared = prepare_yaml("a: [", "Fallback");
+        assert!(prepared.games().is_empty());
+        let eval = evaluate_prepared(prepared, "P1", &[], &OptionDefinitions::new(), &[]);
+        assert_eq!(eval.games, vec!["Fallback"]);
+        assert!(eval.parse_error.is_some());
+    }
+
+    #[test]
+    fn test_evaluate_checks_games_triggers_could_set() {
+        let f = filter(DEATH_LINK);
+        let filters = [custom("1", &f)];
+        let yaml = r#"
+name: P1
+game:
+  A: 1
+linked_options:
+  - name: never
+    percentage: 0
+    options:
+      null:
+        game: D
+  - name: sometimes
+    percentage: 10
+    options:
+      null:
+        +game:
+          E: 1
+triggers:
+  - option_category: A
+    option_name: mode
+    option_result: hard
+    options:
+      null:
+        game: B
+A:
+  mode: hard
+  death_link: true
+  triggers:
+    - option_category: A
+      option_name: mode
+      option_result: hard
+      options:
+        null:
+          game: C
+B:
+  death_link: true
+C:
+  death_link: true
+D:
+  death_link: true
+E:
+  death_link: true
+"#;
+        let eval = evaluate_yaml(yaml, "A", "P1", &filters, &OptionDefinitions::new(), &[]);
+        // A when nothing fires, E when the linked option does, and B when the trigger does.
+        // The game section's trigger runs after the game is rolled, and D's never fires.
+        assert_eq!(eval.games, vec!["A", "E", "B"]);
+        let flagged: Vec<_> = eval.flags.iter().map(|f| f.game.as_deref()).collect();
+        assert_eq!(flagged, vec![Some("A"), Some("E"), Some("B")]);
     }
 
     #[test]
@@ -533,15 +695,267 @@ B:
             },
         ];
         let yaml = "name: P1\ngame: Test\nTest:\n  plando_items:\n    - items:\n        Sword: 1\n      world: P2\n";
-        let eval = evaluate_yaml(yaml, "Test", "P1", &filters, &room);
+        let eval = evaluate_yaml(
+            yaml,
+            "Test",
+            "P1",
+            &filters,
+            &OptionDefinitions::new(),
+            &room,
+        );
         assert_eq!(eval.flags.len(), 1);
         assert!(eval.flags[0].builtin);
         assert_eq!(eval.flags[0].severity, Severity::Error);
     }
 
+    fn lego_options() -> OptionDefinitions {
+        let named_range = |names: &[(&str, i64)], range| OptionValues {
+            kind: OptionKind::Range,
+            names: names.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+            range: Some(range),
+            default: None,
+        };
+        let options = GameOptions::from([
+            (
+                "minikit_goal_amount".to_string(),
+                named_range(&[("use_percentage_option", -1)], (1, 360)),
+            ),
+            (
+                "complete_levels_goal_amount_percentage".to_string(),
+                named_range(&[("disabled", 0)], (1, 100)),
+            ),
+            (
+                "goal".to_string(),
+                OptionValues {
+                    kind: OptionKind::Choice,
+                    names: [
+                        ("defeat_vader".to_string(), 0),
+                        ("minikits".to_string(), 1),
+                        ("off".to_string(), 2),
+                    ]
+                    .into(),
+                    range: None,
+                    default: None,
+                },
+            ),
+            (
+                "death_link".to_string(),
+                OptionValues {
+                    kind: OptionKind::Toggle,
+                    names: Default::default(),
+                    range: None,
+                    default: None,
+                },
+            ),
+        ]);
+        OptionDefinitions::from([("Lego".to_string(), std::sync::Arc::new(options))])
+    }
+
+    fn flagged(filter: &Filter, yaml: &str, options: &OptionDefinitions) -> bool {
+        let filters = [custom("1", filter)];
+        !evaluate_yaml(yaml, "Lego", "P1", &filters, options, &[])
+            .flags
+            .is_empty()
+    }
+
+    #[test]
+    fn test_named_values_compare_as_their_numbers() {
+        let named = "name: P1\ngame: Lego\nLego:\n  minikit_goal_amount: use_percentage_option\n  complete_levels_goal_amount_percentage: disabled\n";
+        let numbers = "name: P1\ngame: Lego\nLego:\n  minikit_goal_amount: -1\n  complete_levels_goal_amount_percentage: 0\n";
+        let options = lego_options();
+
+        let less_than = filter_with_then(
+            r#"{"type": "or", "predicates": [
+                {"type": "check", "path": "minikit_goal_amount", "check": {"type": "less_than", "value": 0}},
+                {"type": "check", "path": "complete_levels_goal_amount_percentage", "check": {"type": "less_than", "value": 1}}
+            ]}"#,
+        );
+        assert!(flagged(&less_than, named, &options));
+        assert!(flagged(&less_than, numbers, &options));
+
+        let equals = filter_with_then(
+            r#"{"type": "check", "path": "minikit_goal_amount", "check": {"type": "equals", "value": "use_percentage_option"}}"#,
+        );
+        assert!(flagged(&equals, named, &options));
+        assert!(flagged(&equals, numbers, &options));
+
+        let not_equals = filter_with_then(
+            r#"{"type": "check", "path": "minikit_goal_amount", "check": {"type": "not_equals", "value": "-1"}}"#,
+        );
+        assert!(!flagged(&not_equals, named, &options));
+        assert!(!flagged(&not_equals, numbers, &options));
+
+        let truthy = filter_with_then(
+            r#"{"type": "check", "path": "complete_levels_goal_amount_percentage", "check": {"type": "truthy"}}"#,
+        );
+        assert!(!flagged(&truthy, named, &options));
+        assert!(!flagged(&truthy, numbers, &options));
+
+        // A name that stands for a number other than 0 isn't on for it, it's read as a name
+        let minikits_on = filter_with_then(
+            r#"{"type": "check", "path": "minikit_goal_amount", "check": {"type": "truthy"}}"#,
+        );
+        assert!(!flagged(&minikits_on, named, &options));
+        assert!(flagged(&minikits_on, numbers, &options));
+
+        // Without the definitions, values compare as they're written
+        let unknown = OptionDefinitions::new();
+        assert!(!flagged(&less_than, named, &unknown));
+        assert!(flagged(&less_than, numbers, &unknown));
+        assert!(flagged(&equals, named, &unknown));
+        assert!(!flagged(&equals, numbers, &unknown));
+    }
+
+    #[test]
+    fn test_choices_and_toggles_compare_as_their_numbers() {
+        let options = lego_options();
+        let goal = filter_with_then(
+            r#"{"type": "check", "path": "goal", "check": {"type": "equals", "value": "minikits"}}"#,
+        );
+        assert!(flagged(&goal, "game: Lego\nLego:\n  goal: 1\n", &options));
+        assert!(flagged(
+            &goal,
+            "game: Lego\nLego:\n  goal: Minikits\n",
+            &options
+        ));
+        assert!(flagged(
+            &goal,
+            "game: Lego\nLego:\n  goal:\n    defeat_vader: 1\n    1: 1\n",
+            &options
+        ));
+        assert!(!flagged(&goal, "game: Lego\nLego:\n  goal: 0\n", &options));
+
+        // A choice is on or off by its name, not by whether its number is 0
+        let goal_on =
+            filter_with_then(r#"{"type": "check", "path": "goal", "check": {"type": "truthy"}}"#);
+        assert!(!flagged(
+            &goal_on,
+            "game: Lego\nLego:\n  goal: off\n",
+            &options
+        ));
+        assert!(!flagged(
+            &goal_on,
+            "game: Lego\nLego:\n  goal: defeat_vader\n",
+            &options
+        ));
+
+        let death_link = filter_with_then(
+            r#"{"type": "check", "path": "death_link", "check": {"type": "equals", "value": "true"}}"#,
+        );
+        for on in ["true", "on", "1", "'yes'"] {
+            let yaml = format!("game: Lego\nLego:\n  death_link: {on}\n");
+            assert!(flagged(&death_link, &yaml, &options), "{on}");
+        }
+        assert!(!flagged(
+            &death_link,
+            "game: Lego\nLego:\n  death_link: off\n",
+            &options
+        ));
+    }
+
+    #[test]
+    fn test_expression_filters() {
+        let filter = filter_with_then(
+            r#"{"type": "expression", "expression": "minikit_goal_amount * 2 < 0"}"#,
+        );
+        assert_eq!(filter.validate(), Ok(()));
+        let options = lego_options();
+        assert!(flagged(
+            &filter,
+            "game: Lego\nLego:\n  minikit_goal_amount: use_percentage_option\n",
+            &options
+        ));
+        assert!(!flagged(
+            &filter,
+            "game: Lego\nLego:\n  minikit_goal_amount: 5\n",
+            &options
+        ));
+
+        let bad = filter_with_then(r#"{"type": "expression", "expression": "a + b"}"#);
+        assert!(bad.validate().unwrap_err().contains("needs a comparison"));
+
+        // Dividing by what could be 0 is reported on the YAML
+        let divide = filter_with_then(
+            r#"{"type": "expression", "expression": "10 / complete_levels_goal_amount_percentage > 1"}"#,
+        );
+        let filters = [custom("1", &divide)];
+        let yaml = "game: Lego\nLego:\n  complete_levels_goal_amount_percentage: disabled\n";
+        let eval = evaluate_yaml(yaml, "Lego", "P1", &filters, &options, &[]);
+        assert_eq!(eval.flags[0].outcome, Outcome::Error);
+    }
+
+    #[test]
+    fn test_conditions_that_cant_be_evaluated_in_groups() {
+        let options = lego_options();
+        let yaml = "game: Lego\nLego:\n  complete_levels_goal_amount_percentage: disabled\n";
+        let broken = r#"{"type": "expression", "expression": "10 / complete_levels_goal_amount_percentage > 1"}"#;
+        let holds = r#"{"type": "expression", "expression": "1 > 0"}"#;
+        let fails = r#"{"type": "expression", "expression": "0 > 1"}"#;
+        let outcome = |then: String| {
+            let filter = filter_with_then(&then);
+            let filters = [custom("1", &filter)];
+            let eval = evaluate_yaml(yaml, "Lego", "P1", &filters, &options, &[]);
+            eval.flags.first().map(|f| f.outcome.clone())
+        };
+        for (group, a, b, expected) in [
+            ("or", broken, holds, Some(Outcome::Fail)),
+            ("or", holds, broken, Some(Outcome::Fail)),
+            ("or", broken, fails, Some(Outcome::Error)),
+            ("and", broken, fails, None),
+            ("and", fails, broken, None),
+            ("and", broken, holds, Some(Outcome::Error)),
+        ] {
+            let then = format!(r#"{{"type": "{group}", "predicates": [{a}, {b}]}}"#);
+            assert_eq!(outcome(then), expected, "{group} {a} {b}");
+        }
+        let at_least = |count: usize| {
+            outcome(format!(
+                r#"{{"type": "at_least", "count": {count}, "predicates": [{holds}, {broken}, {fails}]}}"#
+            ))
+        };
+        assert_eq!(at_least(1), Some(Outcome::Fail));
+        assert_eq!(at_least(2), Some(Outcome::Error));
+        assert_eq!(at_least(3), None);
+
+        // A trigger that can't be evaluated matters when the YAML would be flagged
+        let with_trigger = |then: &str| {
+            let filter = filter(&format!(
+                r#"{{"name": "x", "when": {broken}, "then": {then}, "severity": "info"}}"#
+            ));
+            let filters = [custom("1", &filter)];
+            let eval = evaluate_yaml(yaml, "Lego", "P1", &filters, &options, &[]);
+            eval.flags.first().map(|f| f.outcome.clone())
+        };
+        assert_eq!(with_trigger(fails), None);
+        assert_eq!(with_trigger(holds), Some(Outcome::Error));
+    }
+
+    #[test]
+    fn test_random_is_any_case_only_for_options() {
+        let options = lego_options();
+        let not_random = filter_with_then(
+            r#"{"type": "check", "path": "goal", "check": {"type": "not_equals", "value": "Random"}}"#,
+        );
+        // Free text that happens to be `Random` isn't rolled
+        let yaml = "game: Lego\nLego:\n  goal: Random\n";
+        assert!(!flagged(&not_random, yaml, &OptionDefinitions::new()));
+        // An option reads it as random, which can roll something other than `Random`
+        assert!(flagged(&not_random, yaml, &options));
+    }
+
+    #[test]
+    fn test_random_ranges_compare_with_named_values() {
+        let options = lego_options();
+        let equals = filter_with_then(
+            r#"{"type": "check", "path": "minikit_goal_amount", "check": {"type": "equals", "value": "use_percentage_option"}}"#,
+        );
+        let yaml = "game: Lego\nLego:\n  minikit_goal_amount: random-range-1-10\n";
+        assert!(!flagged(&equals, yaml, &options));
+    }
+
     #[test]
     fn test_evaluate_reports_unparseable_yaml() {
-        let eval = evaluate_yaml("a: [", "Test", "P1", &[], &[]);
+        let eval = evaluate_yaml("a: [", "Test", "P1", &[], &OptionDefinitions::new(), &[]);
         assert!(eval.parse_error.is_some());
         assert!(eval.flags.is_empty());
     }

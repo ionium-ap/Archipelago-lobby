@@ -11,6 +11,7 @@ use crate::error::Result;
 use crate::schema::{
     discord_users, room_review_filters, rooms, yaml_review_comments, yaml_review_marks, yamls,
 };
+use semver::Version;
 
 #[derive(Debug, Clone, Queryable, Selectable)]
 #[diesel(table_name = room_review_filters)]
@@ -352,6 +353,19 @@ pub async fn get_yaml_content_sha256s(
                 "encode(sha256(convert_to(coalesce(yamls.edited_content, yamls.content), 'UTF8')), 'hex')",
             ),
         ))
+        .get_results(conn)
+        .await?)
+}
+
+/// The worlds each YAML of the room was validated with, without reading the YAMLs
+#[tracing::instrument(skip(conn))]
+pub async fn get_room_yaml_apworlds(
+    room_id: RoomId,
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<Vec<(String, Version)>>> {
+    Ok(yamls::table
+        .filter(yamls::room_id.eq(room_id))
+        .select(yamls::apworlds)
         .get_results(conn)
         .await?)
 }

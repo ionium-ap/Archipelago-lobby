@@ -4,19 +4,70 @@ use crate::yaml_value_as_string;
 
 /// Every value `get_choice` in Archipelago's Generate.py could roll from `val`. It takes a
 /// plain value as is, rolls a mapping by its weights, and picks a list's element at random, so
-/// these are the value itself, the keys with a nonzero weight, or the list's elements.
-fn possible_choices(val: &Value) -> Vec<&Value> {
+/// these are the value itself, the keys with a weight above zero, or the list's elements.
+/// `random.choices` never picks a key whose weight is zero or less.
+pub(crate) fn possible_choices(val: &Value) -> Vec<&Value> {
     if let Some(seq) = val.as_sequence() {
         return seq.iter().collect();
     }
     if let Some(map) = val.as_mapping() {
         return map
             .iter()
-            .filter(|(_, weight)| weight.as_integer().unwrap_or(0) != 0)
+            .filter(|(_, weight)| roll_weight(weight).is_some_and(|w| w > 0))
             .map(|(key, _)| key)
             .collect();
     }
     vec![val]
+}
+
+/// The weight `get_choice` gives a key of a mapping. Archipelago passes each weight through
+/// Python's `int()`, which cuts a decimal down to a whole number (`2.5` is 2, `0.5` is 0), reads
+/// `true` as 1, and reads a whole number written as text (`"3"`). `None` for what `int()`
+/// refuses, which fails the generation.
+fn roll_weight(weight: &Value) -> Option<i64> {
+    if let Some(i) = weight.as_integer() {
+        return Some(i);
+    }
+    if let Some(b) = weight.as_bool() {
+        return Some(i64::from(b));
+    }
+    if let Some(f) = weight.as_floating_point() {
+        // `as` saturates, and past the range of i64 only the sign matters here
+        return f.is_finite().then(|| f.trunc() as i64);
+    }
+    let text = weight.as_str()?.trim();
+    // Archipelago reads YAML 1.1, where these are booleans
+    match text {
+        "yes" | "Yes" | "YES" | "on" | "On" | "ON" => return Some(1),
+        "no" | "No" | "NO" | "off" | "Off" | "OFF" => return Some(0),
+        _ => {}
+    }
+    python_int(text)
+}
+
+/// Reads a whole number the way Python's `int()` reads text: an optional sign, then digits,
+/// with single underscores allowed between them. A number too big for i64 saturates.
+fn python_int(text: &str) -> Option<i64> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let well_formed = !digits.is_empty()
+        && !digits.starts_with('_')
+        && !digits.ends_with('_')
+        && !digits.contains("__")
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '_');
+    if !well_formed {
+        return None;
+    }
+    let magnitude = digits
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .fold(0i64, |n, digit| {
+            n.saturating_mul(10).saturating_add(i64::from(digit - b'0'))
+        });
+
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 /// Whether the option a trigger checks could roll one of the trigger's results.
@@ -207,10 +258,22 @@ fn game_section_triggers(yaml: &Value) -> Vec<Trigger> {
 /// a trigger fires if any name it could roll names an option that could roll any of its
 /// results, and a percentage above zero always lets it.
 pub fn resolve_triggers(yaml: &Value) -> Value {
+    resolve_triggers_and_games(yaml).0
+}
+
+/// Applies the YAML's linked options and triggers like `resolve_triggers`, and lists the games
+/// the YAML could roll, once each. Archipelago rolls `game` after the linked options and the
+/// top-level triggers, so these are the games any of them could set, and the games from before
+/// each, which the YAML still has when it doesn't fire. The game sections' triggers run after
+/// the roll and can't change it.
+pub fn resolve_triggers_and_games(yaml: &Value) -> (Value, Vec<String>) {
     let mut current = yaml.clone();
+    let mut games = Vec::new();
+    add_games(&mut games, &current);
 
     for options in &linked_options(yaml) {
         apply_options(&mut current, options);
+        add_games(&mut games, &current);
     }
 
     let top_level: Vec<Trigger> = current
@@ -219,13 +282,23 @@ pub fn resolve_triggers(yaml: &Value) -> Value {
         .unwrap_or_default();
     for trigger in &top_level {
         apply_trigger(&mut current, trigger);
+        add_games(&mut games, &current);
     }
 
     for trigger in &game_section_triggers(&current) {
         apply_trigger(&mut current, trigger);
     }
 
-    current
+    (current, games)
+}
+
+/// Adds the games the YAML can roll as it stands to `games`, those not in it yet
+fn add_games(games: &mut Vec<String>, yaml: &Value) {
+    for game in crate::extract_game_names(yaml) {
+        if !games.contains(&game) {
+            games.push(game);
+        }
+    }
 }
 
 /// A section of the YAML: a game's, or the top level for `None`.
@@ -923,6 +996,85 @@ Test:
             game_option(&resolved, "Test", "goal").as_str(),
             Some("beat_the_game")
         );
+    }
+
+    #[test]
+    fn test_trigger_reads_weights_as_archipelago_does() {
+        let raw = r#"
+Test:
+  mode:
+    easy: 0.5
+    hard: 1.5
+  difficulty:
+    normal: '0'
+    expert: ' 2 '
+  speed:
+    slow: 1
+    fast: -1
+  death_link: false
+  goal: beat_the_game
+  local_items: []
+  triggers:
+    - option_category: Test
+      option_name: mode
+      option_result: hard
+      options:
+        Test:
+          death_link: true
+    - option_category: Test
+      option_name: difficulty
+      option_result: expert
+      options:
+        Test:
+          +local_items: [Sword]
+    - option_category: Test
+      option_name: mode
+      option_result: easy
+      options:
+        Test:
+          goal: never
+    - option_category: Test
+      option_name: speed
+      option_result: fast
+      options:
+        Test:
+          goal: never
+"#;
+        let resolved = resolve_triggers(&parse_yaml(raw));
+        assert_eq!(
+            game_option(&resolved, "Test", "death_link").as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            game_option(&resolved, "Test", "local_items")
+                .as_sequence()
+                .map(Vec::len),
+            Some(1)
+        );
+        // 0.5 is cut down to 0, and a negative weight is never picked
+        assert_eq!(
+            game_option(&resolved, "Test", "goal").as_str(),
+            Some("beat_the_game")
+        );
+    }
+
+    #[test]
+    fn test_python_int() {
+        for (text, expected) in [
+            ("3", Some(3)),
+            ("+3", Some(3)),
+            ("-3", Some(-3)),
+            ("1_000", Some(1000)),
+            ("99999999999999999999", Some(i64::MAX)),
+            ("1.5", None),
+            ("1__0", None),
+            ("_1", None),
+            ("", None),
+            ("-", None),
+            ("ten", None),
+        ] {
+            assert_eq!(python_int(text), expected, "{text}");
+        }
     }
 
     #[test]

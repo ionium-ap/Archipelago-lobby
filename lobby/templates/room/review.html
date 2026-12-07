@@ -52,15 +52,18 @@
         </label>
         <span id="review-summary" class="review-summary"></span>
     </div>
+    {# The games filters were evaluated on without their options, and why, see `review.js` #}
+    <div id="review-options-missing" class="review-options-missing" hidden></div>
     <div class="review-table-scroll">
     <table class="styled review-results">
         <thead>
+            {# Clicking a header with a sort key sorts by it, see `review.js` #}
             <tr>
-                <th>Player</th>
-                <th>Game</th>
-                <th>Uploaded by</th>
-                <th>Flags</th>
-                <th class="shrink">Review</th>
+                <th data-sort-key="player" tabindex="0">Player</th>
+                <th data-sort-key="game" tabindex="0">Game</th>
+                <th data-sort-key="owner" tabindex="0">Uploaded by</th>
+                <th data-sort-key="flags" tabindex="0">Flags</th>
+                <th class="shrink" data-sort-key="review" tabindex="0">Review</th>
                 <th class="shrink"></th>
             </tr>
         </thead>
@@ -136,7 +139,13 @@
             <div>
                 <label for="rf-game">Game</label>
                 <input type="text" id="rf-game" list="rf-games" placeholder="Every game">
-                <datalist id="rf-games"></datalist>
+                <datalist id="rf-games">
+                    {%- for game in games %}
+                    <option value="{{ game }}">
+                    {%- endfor %}
+                </datalist>
+                {# What the conditions' option fields suggest, see `review.js` #}
+                <datalist id="rf-options"></datalist>
             </div>
             <div>
                 <label for="rf-severity">Severity</label>

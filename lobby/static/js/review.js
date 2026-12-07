@@ -5,6 +5,8 @@
 (() => {
     const root = document.getElementById("review");
     const roomId = root.dataset.roomId;
+    // The games of the lobby's index, which the page comes with, for the filter editor
+    const indexGames = [...document.querySelectorAll("#rf-games option")].map((o) => o.value);
     const api = `/api/room/${roomId}/review`;
 
     const SEVERITY_RANK = { info: 0, warning: 1, error: 2 };
@@ -34,9 +36,12 @@
         { type: "or", label: "Any of" },
         { type: "at_least", label: "At least" },
         { type: "not", label: "Not" },
+        { type: "expression", label: "Expression" },
     ];
 
     let state = { builtins: [], filters: [], yamls: [] };
+    // Whether `state` is the server's yet, and not the empty one the page starts with
+    let loadedOnce = false;
 
     // == Helpers ==
 
@@ -135,6 +140,7 @@
             return;
         }
         state = loaded;
+        loadedOnce = true;
         render();
     }
 
@@ -298,6 +304,102 @@
         return Math.max(-1, ...flags.map((f) => SEVERITY_RANK[f.severity]));
     }
 
+    // == Sorting ==
+
+    // What's left to look at first, YAMLs marked OK last. The table is in this order unless a
+    // reviewer sorts it by a column, and rows the column doesn't tell apart are too.
+    function lookAtFirst(a, b) {
+        return isDone(a.yaml) - isDone(b.yaml)
+            || b.rank - a.rank
+            || b.flags.length - a.flags.length
+            || a.yaml.player_name.localeCompare(b.yaml.player_name);
+    }
+
+    const byText = (text) => (a, b) => text(a.yaml).localeCompare(text(b.yaml), undefined, { sensitivity: "base" });
+    // What's left to do first
+    const REVIEW_ORDER = { unreviewed: 0, changed: 1, needs_changes: 2, ok: 3 };
+    // The columns the table can be sorted by, in ascending order
+    const SORTS = {
+        player: byText((y) => y.player_name),
+        game: byText((y) => y.games.join(", ")),
+        owner: byText((y) => y.owner_name),
+        // Least severe first, then fewest
+        flags: (a, b) => a.rank - b.rank || a.flags.length - b.flags.length,
+        review: (a, b) => REVIEW_ORDER[reviewState(a.yaml)] - REVIEW_ORDER[reviewState(b.yaml)],
+    };
+    let sortKey = null;
+    let sortDir = "asc";
+
+    const resultHeaders = document.querySelectorAll(".review-results th[data-sort-key]");
+    // Ascending, then descending, then back to what's left to look at first
+    function sortByColumn(key) {
+        if (sortKey !== key) {
+            sortKey = key;
+            sortDir = "asc";
+        } else if (sortDir === "asc") {
+            sortDir = "desc";
+        } else {
+            sortKey = null;
+        }
+        for (const header of resultHeaders) {
+            header.querySelector(".sort-indicator")?.remove();
+            header.removeAttribute("aria-sort");
+            if (header.dataset.sortKey === sortKey) {
+                header.setAttribute("aria-sort", sortDir === "asc" ? "ascending" : "descending");
+                header.append(el("i", { class: `fa sort-indicator fa-sort-${sortDir === "asc" ? "up" : "down"}` }));
+            }
+        }
+        // Before the first load, the table says it's loading
+        if (loadedOnce) {
+            renderResults();
+        }
+    }
+    for (const header of resultHeaders) {
+        header.addEventListener("click", () => sortByColumn(header.dataset.sortKey));
+        header.addEventListener("keydown", (e) => {
+            // A held key repeats, which would cycle through the orders
+            if ((e.key === "Enter" || e.key === " ") && !e.repeat) {
+                e.preventDefault();
+                sortByColumn(header.dataset.sortKey);
+            }
+        });
+    }
+
+    // Why games have no options, as the server says (`GamesWithoutOptions`), in the order they're
+    // shown. Those a reload can fix stand out.
+    const OPTIONS_MISSING = [
+        { key: "generating", reload: true, text: (games) => `The options of ${games} are being generated. Reload in a minute.` },
+        { key: "unreadable", reload: true, text: (games) => `The options of ${games} couldn't be read. Reload to try again.` },
+        { key: "failed", text: (games) => `The options of ${games} couldn't be generated. Will be retried later.` },
+        { key: "unsupported_version", text: (games) => `The options of ${games} can't be looked up for this room's Archipelago version.` },
+        { key: "disabled", text: (games) => `This room has no version of ${games} enabled.` },
+        { key: "unknown", text: (games) => `The lobby doesn't know ${games}.` },
+    ];
+
+    // Says which games filters were evaluated on without their options, and what that changes.
+    // Only while a filter is on, as it changes nothing otherwise.
+    function renderOptionsMissing() {
+        const box = document.getElementById("review-options-missing");
+        const missing = state.games_without_options ?? {};
+        const anyFilterOn = state.builtins.some((b) => b.enabled)
+            || state.filters.some((f) => f.enabled && !f.error);
+        const lines = OPTIONS_MISSING
+            .filter(({ key }) => missing[key]?.length)
+            .map(({ key, reload, text }) =>
+                el("p", { class: reload ? "review-options-reload" : null, text: text(missing[key].join(", ")) }));
+
+        box.hidden = !anyFilterOn || lines.length === 0;
+        if (box.hidden) {
+            box.replaceChildren();
+            return;
+        }
+        box.replaceChildren(...lines, el("p", {
+            text: "For these games, filters compare named values as written, so a name doesn't match "
+                + "the number it stands for, and an expression doesn't match a YAML that leaves out "
+                + "an option it uses.",
+        }));
+    }
+
     function renderResults() {
         const body = document.getElementById("review-results-body");
         const query = search.value.trim().toLowerCase();
@@ -323,12 +425,12 @@
             rows.push({ yaml, flags, rank: worstRank(flags, yaml) });
         }
 
-        // What's left to look at first, YAMLs marked OK last
-        rows.sort((a, b) =>
-            isDone(a.yaml) - isDone(b.yaml)
-            || b.rank - a.rank
-            || b.flags.length - a.flags.length
-            || a.yaml.player_name.localeCompare(b.yaml.player_name));
+        rows.sort((a, b) => {
+            const sorted = sortKey ? SORTS[sortKey](a, b) : 0;
+            return (sortDir === "asc" ? sorted : -sorted) || lookAtFirst(a, b);
+        });
+
+        renderOptionsMissing();
 
         const reviewed = state.yamls.filter((y) => y.mark && !y.mark.changed).length;
         document.getElementById("review-summary").textContent =
@@ -925,7 +1027,9 @@
         model.when ??= null;
 
         document.getElementById("review-editor-title").textContent = entry ? "Edit filter" : "New filter";
-        const games = [...new Set(state.yamls.flatMap((y) => y.games))].sort();
+        // The lobby's games, and the room's that it doesn't have
+        const games = [...new Set([...indexGames, ...state.yamls.flatMap((y) => y.games)])]
+            .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
         document.getElementById("rf-games").replaceChildren(...games.map((g) => el("option", { value: g })));
 
         hideEditorError();
@@ -946,10 +1050,115 @@
         (tab === "builder" ? fields.name : fields.json).focus();
     }
 
+    // == Option suggestions ==
+
+    // What the option fields suggest: the options of the filter's game, or, for a filter for
+    // every game, the options of any of the room's games, those most of them have first. A
+    // game's options are asked for once, unless they couldn't be read yet.
+    const gameOptions = new Map();
+    let suggestionsFor = 0;
+    let suggestionRetry = null;
+    // How long to wait for options that couldn't be read yet, and how many times
+    const SUGGESTION_RETRY_MS = 5000;
+    const SUGGESTION_RETRIES = 24;
+    // How many games one request asks for, as the server takes
+    const OPTION_GAMES_PER_REQUEST = 500;
+    // Game names come from the YAMLs; one longer than this is no game, and could make the
+    // request too big for the server
+    const MAX_GAME_NAME_LENGTH = 200;
+
+    // Asks for the options of the games not known yet, returns whether some can't be read yet
+    async function fetchGameOptions(games) {
+        const unknown = games.filter((g) => !gameOptions.has(g));
+        let pending = false;
+        for (let i = 0; i < unknown.length; i += OPTION_GAMES_PER_REQUEST) {
+            const asked = unknown.slice(i, i + OPTION_GAMES_PER_REQUEST);
+            let found;
+            try {
+                found = await request("POST", `${api}/options`, { games: asked });
+            } catch {
+                return true;
+            }
+            for (const game of asked) {
+                if (found?.[game] && !found[game].pending) {
+                    gameOptions.set(game, found[game].options);
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        return pending;
+    }
+
+    async function suggestOptions(retries = SUGGESTION_RETRIES) {
+        const thisRequest = ++suggestionsFor;
+        clearTimeout(suggestionRetry);
+        const list = document.getElementById("rf-options");
+        const game = fields.game.value.trim();
+        const games = (game ? [game] : [...new Set(state.yamls.flatMap((y) => y.games))])
+            .filter((g) => g.length <= MAX_GAME_NAME_LENGTH);
+
+        // Another game's options don't stay up while this one's come, but a retry for the same
+        // games leaves what's known in place
+        if (retries === SUGGESTION_RETRIES && games.some((g) => !gameOptions.has(g))) {
+            list.replaceChildren();
+        }
+        const pending = await fetchGameOptions(games);
+        if (thisRequest !== suggestionsFor || !editor.open) {
+            return;
+        }
+
+        // Each option once, with how many of the games have it
+        const known = games.filter((g) => gameOptions.get(g)?.length);
+        const counts = new Map();
+        for (const g of known) {
+            for (const option of gameOptions.get(g)) {
+                const seen = counts.get(option.name);
+                counts.set(option.name, { option: seen?.option ?? option, count: (seen?.count ?? 0) + 1 });
+            }
+        }
+        const options = [...counts.values()]
+            .sort((a, b) => b.count - a.count || a.option.name.localeCompare(b.option.name));
+        const shown = options.map(({ option, count }) => {
+            const named = option.display_name !== option.name ? option.display_name : "";
+            const shared = known.length > 1 ? `${count}/${known.length}` : "";
+            const extra = [named, shared].filter(Boolean).join(", ");
+            // Some browsers show only the label, so it names the option too
+            return { value: option.name, label: extra ? `${option.name} (${extra})` : "" };
+        });
+        // Rebuilding the list closes it in some browsers, a retry that changes nothing doesn't
+        const same = list.options.length === shown.length
+            && shown.every((o, i) => list.options[i].value === o.value
+                && (list.options[i].getAttribute("label") ?? "") === o.label);
+        if (!same) {
+            list.replaceChildren(...shown.map((o) => el("option", { value: o.value, label: o.label || undefined })));
+        }
+
+        if (pending && retries > 0) {
+            suggestionRetry = setTimeout(() => suggestOptions(retries - 1), SUGGESTION_RETRY_MS);
+        }
+    }
+
+    // After a pause in typing, not for every partial name
+    let gameTyping = null;
+    fields.game.addEventListener("input", () => {
+        // A retry would ask for the name being typed
+        clearTimeout(suggestionRetry);
+        clearTimeout(gameTyping);
+        gameTyping = setTimeout(() => suggestOptions(), 400);
+    });
+    editor.addEventListener("close", () => {
+        // What's still coming doesn't fill the next filter's suggestions
+        suggestionsFor++;
+        clearTimeout(suggestionRetry);
+        clearTimeout(gameTyping);
+    });
+
     function loadFieldsFromModel() {
         fields.name.value = model.name ?? "";
         fields.description.value = model.description ?? "";
         fields.game.value = model.game ?? "";
+        suggestOptions();
         fields.severity.value = model.severity ?? "warning";
         fields.whenEnabled.checked = model.when !== null;
         renderPredicates();
@@ -997,6 +1206,16 @@
 
         if (pred.type === "check") {
             header.append(...checkFields(pred));
+        } else if (pred.type === "expression") {
+            const expression = el("input", {
+                type: "text", value: pred.expression ?? "", class: "rf-expression",
+                placeholder: "(MinPonCost + MaxPonCost) / 2 > 300",
+                title: "Options, numbers, + - * /, parentheses, min(..) and max(..), and one comparison: "
+                    + "> >= < <= == !=. An option the YAML doesn't set has its default; one that can roll "
+                    + "several values matches if one of them could.",
+            });
+            expression.addEventListener("input", () => { pred.expression = expression.value.trim(); });
+            header.append(expression);
         } else if (pred.type === "not") {
             box.append(el("div", { class: "rf-pred-children" },
                 predicateEditor(pred.predicate, (p) => { pred.predicate = p; }, null)));
@@ -1051,6 +1270,10 @@
                 return pred.type === "check" ? pred : (children.find((c) => c.type === "check") ?? newCheck());
             case "not":
                 return { type: "not", predicate: pred.type === "not" ? pred.predicate : pred };
+            case "expression":
+                return pred.type === "expression"
+                    ? pred
+                    : (children.find((c) => c.type === "expression") ?? { type: "expression", expression: "" });
             case "at_least":
                 return { type: "at_least", count: 1, predicates: children };
             default:
@@ -1059,7 +1282,9 @@
     }
 
     function checkFields(pred) {
-        const path = el("input", { type: "text", value: pred.path, placeholder: "option", class: "rf-path" });
+        const path = el("input", {
+            type: "text", value: pred.path, placeholder: "option", class: "rf-path", list: "rf-options",
+        });
         path.addEventListener("input", () => { pred.path = path.value.trim(); });
 
         const typeSelect = el("select", {},
