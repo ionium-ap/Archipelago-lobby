@@ -365,6 +365,41 @@
         });
     }
 
+    // Why games have no options, as the server says (`GamesWithoutOptions`), in the order they're
+    // shown. Those a reload can fix stand out.
+    const OPTIONS_MISSING = [
+        { key: "generating", reload: true, text: (games) => `The options of ${games} are being generated. Reload in a minute.` },
+        { key: "unreadable", reload: true, text: (games) => `The options of ${games} couldn't be read. Reload to try again.` },
+        { key: "failed", text: (games) => `The options of ${games} couldn't be generated. Will be retried later.` },
+        { key: "unsupported_version", text: (games) => `The options of ${games} can't be looked up for this room's Archipelago version.` },
+        { key: "disabled", text: (games) => `This room has no version of ${games} enabled.` },
+        { key: "unknown", text: (games) => `The lobby doesn't know ${games}.` },
+    ];
+
+    // Says which games filters were evaluated on without their options, and what that changes.
+    // Only while a filter is on, as it changes nothing otherwise.
+    function renderOptionsMissing() {
+        const box = document.getElementById("review-options-missing");
+        const missing = state.games_without_options ?? {};
+        const anyFilterOn = state.builtins.some((b) => b.enabled)
+            || state.filters.some((f) => f.enabled && !f.error);
+        const lines = OPTIONS_MISSING
+            .filter(({ key }) => missing[key]?.length)
+            .map(({ key, reload, text }) =>
+                el("p", { class: reload ? "review-options-reload" : null, text: text(missing[key].join(", ")) }));
+
+        box.hidden = !anyFilterOn || lines.length === 0;
+        if (box.hidden) {
+            box.replaceChildren();
+            return;
+        }
+        box.replaceChildren(...lines, el("p", {
+            text: "For these games, filters compare named values as written, so a name doesn't match "
+                + "the number it stands for, and an expression doesn't match a YAML that leaves out "
+                + "an option it uses.",
+        }));
+    }
+
     function renderResults() {
         const body = document.getElementById("review-results-body");
         const query = search.value.trim().toLowerCase();
@@ -395,13 +430,7 @@
             return (sortDir === "asc" ? sorted : -sorted) || lookAtFirst(a, b);
         });
 
-        const pending = document.getElementById("review-options-pending");
-        const games = state.games_without_options || [];
-        pending.hidden = games.length === 0;
-        pending.textContent = games.length === 0 ? "" :
-            `The options of ${games.join(", ")} haven't been looked up yet, they're being `
-            + "generated. Until then, filters compare their values as written: a named value "
-            + "doesn't match the number it stands for. Reload in a minute.";
+        renderOptionsMissing();
 
         const reviewed = state.yamls.filter((y) => y.mark && !y.mark.changed).length;
         document.getElementById("review-summary").textContent =

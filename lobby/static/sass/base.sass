@@ -1680,9 +1680,16 @@ select.base-select
   margin-left: auto
   color: hsl(0, 0%, 80%)
 
-.review-options-pending
+// Quiet for what stays as it is, a warning for what a reload fixes
+.review-options-missing
   font-size: 0.85em
-  color: hsl(40, 100%, 75%)
+  color: hsl(0, 0%, 80%)
+
+  p
+    margin: 0.2em 0
+
+  .review-options-reload
+    color: hsl(40, 100%, 75%)
 
 // On a narrow page the tables scroll sideways instead of squashing their text columns:
 // `.styled` lets words break anywhere, which lets a column shrink to one character wide

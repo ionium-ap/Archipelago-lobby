@@ -52,7 +52,8 @@
         </label>
         <span id="review-summary" class="review-summary"></span>
     </div>
-    <p id="review-options-pending" class="review-options-pending" hidden></p>
+    {# The games filters were evaluated on without their options, and why, see `review.js` #}
+    <div id="review-options-missing" class="review-options-missing" hidden></div>
     <div class="review-table-scroll">
     <table class="styled review-results">
         <thead>
