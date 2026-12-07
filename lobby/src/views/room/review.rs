@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
+use apwm::{Index, Manifest, World};
 use askama::Template;
 use askama_web::WebTemplate;
 use chrono::NaiveDateTime;
@@ -358,6 +359,60 @@ struct YamlGames<'a> {
     validated_with: &'a [(String, Version)],
 }
 
+/// The first world of each game of the index, as `Manifest::resolve_from_game_name` finds it
+fn worlds_by_game(index: &Index) -> HashMap<&str, (&String, &World)> {
+    let mut by_game = HashMap::new();
+    for (apworld, world) in &index.worlds {
+        by_game
+            .entry(world.name.as_str())
+            .or_insert((apworld, world));
+    }
+
+    by_game
+}
+
+/// The world of each game each YAML can roll, `(game, apworld, version)`, in the order of
+/// `yamls`: at the version the YAML was validated with when the index still has it, and the
+/// one the manifest has otherwise. A game the index doesn't have, or that the manifest has no
+/// version of, is added to `without` instead.
+fn yaml_worlds(
+    index: &Index,
+    manifest: &Manifest,
+    yamls: &[YamlGames<'_>],
+    without: &mut GamesWithoutOptions,
+) -> Vec<Vec<(String, String, Version)>> {
+    let by_game = worlds_by_game(index);
+
+    let mut yaml_worlds = Vec::with_capacity(yamls.len());
+    for yaml in yamls {
+        let mut worlds = Vec::with_capacity(yaml.games.len());
+        for game in yaml.games {
+            let Some((apworld, world)) = by_game.get(game.as_str()) else {
+                without.unknown.push(game.clone());
+                continue;
+            };
+            let validated = yaml
+                .validated_with
+                .iter()
+                .find(|(name, version)| name == *apworld && world.versions.contains_key(version));
+            let version = match validated {
+                Some((_, version)) => version.clone(),
+                None => match manifest.resolve_from_game_name(game, index) {
+                    Ok((_, version)) => version,
+                    Err(_) => {
+                        without.disabled.push(game.clone());
+                        continue;
+                    }
+                },
+            };
+            worlds.push((game.clone(), (*apworld).clone(), version));
+        }
+        yaml_worlds.push(worlds);
+    }
+
+    yaml_worlds
+}
+
 /// The options of the games each YAML can roll, in the order of `yamls`, and the games without
 /// them. Definitions that aren't cached get generated for a later load, this one does without.
 async fn yaml_options(
@@ -387,41 +442,7 @@ async fn yaml_options(
                 return (per_yaml, without);
             }
         };
-        // The first world of a game, as `Manifest::resolve_from_game_name` finds it
-        let mut by_game = HashMap::new();
-        for (apworld, world) in &index.worlds {
-            by_game
-                .entry(world.name.as_str())
-                .or_insert((apworld, world));
-        }
-        let manifest = &room.settings.manifest;
-
-        let mut yaml_worlds = Vec::with_capacity(yamls.len());
-        for yaml in yamls {
-            let mut worlds = Vec::with_capacity(yaml.games.len());
-            for game in yaml.games {
-                let Some((apworld, world)) = by_game.get(game.as_str()) else {
-                    without.unknown.push(game.clone());
-                    continue;
-                };
-                let validated = yaml.validated_with.iter().find(|(name, version)| {
-                    name == *apworld && world.versions.contains_key(version)
-                });
-                let version = match validated {
-                    Some((_, version)) => version.clone(),
-                    None => match manifest.resolve_from_game_name(game, &index) {
-                        Ok((_, version)) => version,
-                        Err(_) => {
-                            without.disabled.push(game.clone());
-                            continue;
-                        }
-                    },
-                };
-                worlds.push((game.clone(), (*apworld).clone(), version));
-            }
-            yaml_worlds.push(worlds);
-        }
-        yaml_worlds
+        yaml_worlds(&index, &room.settings.manifest, yamls, &mut without)
     };
 
     // Each world is looked up once, however many YAMLs it's in
@@ -447,8 +468,8 @@ async fn yaml_options(
 
     queue_missing_definitions(
         base,
+        index_manager.offered_bases().await.contains(base),
         &missing,
-        index_manager,
         options_gen_queue,
         options_cache,
         &mut without,
@@ -471,11 +492,11 @@ async fn yaml_options(
 /// a page that does without them until a later load, and adds each game to `without`:
 /// generating when its definitions are coming (queued now, earlier, or not in time and queued
 /// by a later load), failed when their generation failed lately, and unsupported when no
-/// worker serves the base.
+/// worker serves the base. `offered` is whether one does: only then are definitions generated.
 async fn queue_missing_definitions(
     base: &Version,
+    offered: bool,
     missing: &[(String, (String, Version))],
-    index_manager: &IndexManager,
     options_gen_queue: &OptionsGenQueue,
     options_cache: &OptionsCache,
     without: &mut GamesWithoutOptions,
@@ -483,8 +504,7 @@ async fn queue_missing_definitions(
     if missing.is_empty() {
         return;
     }
-    // Only a base a worker serves gets its definitions generated
-    if !index_manager.offered_bases().await.contains(base) {
+    if !offered {
         without
             .unsupported_version
             .extend(missing.iter().map(|(game, _)| game.clone()));
@@ -567,10 +587,45 @@ struct GameOptionNames {
     pending: bool,
 }
 
-/// The options of games, for the filter editor to suggest. A game is at the version the
-/// room's YAMLs were validated with when the room's base still has it, as `yaml_options` finds
-/// it, and at the one the room's manifest has otherwise. A game the lobby doesn't know has no
-/// options.
+/// The world of each game the filter editor asks the options of, `(game, (apworld, version))`:
+/// at the version most of the room's YAMLs were validated with, the newest of those that tie,
+/// when the index still has it, and at the one the manifest has otherwise. `validated` are the
+/// worlds each YAML was validated with. A game the index doesn't have, or that the manifest
+/// has no version of, is left out.
+fn editor_worlds(
+    index: &Index,
+    manifest: &Manifest,
+    games: &[String],
+    validated: &[Vec<(String, Version)>],
+) -> Vec<(String, (String, Version))> {
+    let by_game = worlds_by_game(index);
+    let mut validated_counts: HashMap<(&String, &Version), usize> = HashMap::new();
+    for (apworld, version) in validated.iter().flatten() {
+        *validated_counts.entry((apworld, version)).or_default() += 1;
+    }
+
+    games
+        .iter()
+        .filter_map(|game| {
+            let (apworld, world) = by_game.get(game.as_str())?;
+            let most_validated = validated_counts
+                .iter()
+                .filter(|((name, version), _)| {
+                    name == apworld && world.versions.contains_key(version)
+                })
+                .max_by_key(|((_, version), count)| (**count, (*version).clone()))
+                .map(|((_, version), _)| (*version).clone());
+            let version = match most_validated {
+                Some(version) => version,
+                None => manifest.resolve_from_game_name(game, index).ok()?.1,
+            };
+            Some((game.clone(), ((*apworld).clone(), version)))
+        })
+        .collect()
+}
+
+/// The options of games, for the filter editor to suggest, at the versions `editor_worlds`
+/// finds. A game the lobby doesn't know has no options.
 #[post("/api/room/<room_id>/review/options", data = "<data>")]
 #[tracing::instrument(skip(session, ctx, data, index_manager, options_gen_queue, options_cache))]
 async fn game_option_names(
@@ -618,43 +673,7 @@ async fn game_option_names(
         let Ok(index) = index_manager.index_for(base).await else {
             return Ok(Json(names));
         };
-        let mut by_game = HashMap::new();
-        for (apworld, world) in &index.worlds {
-            by_game
-                .entry(world.name.as_str())
-                .or_insert((apworld, world));
-        }
-        // The version most of the room's YAMLs were validated with, of each world the base
-        // still has it of
-        let mut validated_counts: HashMap<(&String, &Version), usize> = HashMap::new();
-        for (apworld, version) in validated.iter().flatten() {
-            *validated_counts.entry((apworld, version)).or_default() += 1;
-        }
-
-        games
-            .iter()
-            .filter_map(|game| {
-                let (apworld, world) = by_game.get(game.as_str())?;
-                let most_validated = validated_counts
-                    .iter()
-                    .filter(|((name, version), _)| {
-                        name == apworld && world.versions.contains_key(version)
-                    })
-                    .max_by_key(|((_, version), count)| (**count, (*version).clone()))
-                    .map(|((_, version), _)| (*version).clone());
-                let version = match most_validated {
-                    Some(version) => version,
-                    None => {
-                        room.settings
-                            .manifest
-                            .resolve_from_game_name(game, &index)
-                            .ok()?
-                            .1
-                    }
-                };
-                Some((game.clone(), ((*apworld).clone(), version)))
-            })
-            .collect::<Vec<_>>()
+        editor_worlds(&index, &room.settings.manifest, &games, &validated)
     };
 
     let mut missing = Vec::new();
@@ -683,8 +702,8 @@ async fn game_option_names(
     let mut without = GamesWithoutOptions::default();
     queue_missing_definitions(
         base,
+        index_manager.offered_bases().await.contains(base),
         &missing,
-        index_manager,
         options_gen_queue,
         options_cache,
         &mut without,
@@ -1469,8 +1488,19 @@ pub fn routes() -> Vec<rocket::Route> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_stem, CustomFilterInfo};
+    use std::collections::BTreeMap;
+
+    use apwm::{Index, Manifest, VersionReq, World, WorldOrigin};
+    use semver::Version;
+
+    use super::{
+        editor_worlds, file_stem, queue_missing_definitions, yaml_worlds, CustomFilterInfo,
+        GamesWithoutOptions, YamlGames,
+    };
     use crate::db::{ReviewFilter, RoomId};
+    use crate::jobs::OptionsGenQueue;
+    use crate::test_utils::{redis_pool, start_valkey};
+    use crate::views::options_gen::OptionsCache;
 
     fn stored(filter: serde_json::Value) -> ReviewFilter {
         ReviewFilter {
@@ -1513,5 +1543,171 @@ mod tests {
         );
         assert_eq!(file_stem("Héllo wörld"), "h_llo_w_rld");
         assert_eq!(file_stem("!!!"), "filter");
+    }
+
+    fn version(v: &str) -> Version {
+        v.parse().unwrap()
+    }
+
+    /// Alpha at 1.0.0 and 2.0.0, Beta at 1.0.0, and Gamma at 1.0.0, which `manifest` disables
+    fn index() -> Index {
+        let world = |name: &str, versions: &[&str]| World {
+            path: "index".into(),
+            name: name.to_string(),
+            display_name: name.to_string(),
+            default_url: None,
+            default_version: VersionReq::Latest,
+            home: None,
+            versions: versions
+                .iter()
+                .map(|v| (version(v), WorldOrigin::Default))
+                .collect(),
+            disabled: false,
+            supported: true,
+            tags: vec![],
+        };
+        Index {
+            path: "index.toml".into(),
+            archipelago_repo: "https://example.invalid".parse().unwrap(),
+            archipelago_version: version("0.6.7"),
+            index_homepage: String::new(),
+            index_dir: "index".into(),
+            worlds: BTreeMap::from([
+                ("alpha".to_string(), world("Alpha", &["1.0.0", "2.0.0"])),
+                ("beta".to_string(), world("Beta", &["1.0.0"])),
+                ("gamma".to_string(), world("Gamma", &["1.0.0"])),
+            ]),
+        }
+    }
+
+    fn manifest() -> Manifest {
+        let mut manifest = Manifest::new();
+        manifest.add_version_req("gamma", VersionReq::Disabled);
+        manifest
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn test_yaml_worlds_prefer_the_validated_version() {
+        let games = [
+            strings(&["Alpha", "Beta"]),
+            strings(&["Alpha"]),
+            strings(&["Gamma", "Unknown"]),
+        ];
+        let validated = [
+            vec![("alpha".to_string(), version("1.0.0"))],
+            // A version the index no longer has
+            vec![("alpha".to_string(), version("0.5.0"))],
+            vec![],
+        ];
+        let yamls = games
+            .iter()
+            .zip(&validated)
+            .map(|(games, validated)| YamlGames {
+                games,
+                validated_with: validated,
+            })
+            .collect::<Vec<_>>();
+
+        let mut without = GamesWithoutOptions::default();
+        let worlds = yaml_worlds(&index(), &manifest(), &yamls, &mut without);
+
+        let world = |game: &str, apworld: &str, v: &str| {
+            (game.to_string(), apworld.to_string(), version(v))
+        };
+        assert_eq!(
+            worlds,
+            vec![
+                // Validated with Alpha 1.0.0, and Beta at the manifest's version, the latest
+                vec![
+                    world("Alpha", "alpha", "1.0.0"),
+                    world("Beta", "beta", "1.0.0")
+                ],
+                // At the manifest's version, as the index no longer has the validated one
+                vec![world("Alpha", "alpha", "2.0.0")],
+                vec![],
+            ]
+        );
+        assert_eq!(without.disabled, strings(&["Gamma"]));
+        assert_eq!(without.unknown, strings(&["Unknown"]));
+    }
+
+    #[test]
+    fn test_editor_worlds_take_the_version_most_yamls_were_validated_with() {
+        let validated = |versions: &[&str]| {
+            versions
+                .iter()
+                .map(|v| vec![("alpha".to_string(), version(v))])
+                .collect::<Vec<_>>()
+        };
+        let games = strings(&["Alpha", "Beta", "Gamma", "Unknown"]);
+        let alpha_at = |versions: &[&str]| {
+            editor_worlds(&index(), &manifest(), &games, &validated(versions))
+                .into_iter()
+                .find(|(game, _)| game == "Alpha")
+                .map(|(_, (_, version))| version)
+        };
+
+        // The most, and of those the newest
+        assert_eq!(
+            alpha_at(&["1.0.0", "1.0.0", "2.0.0"]),
+            Some(version("1.0.0"))
+        );
+        assert_eq!(alpha_at(&["1.0.0", "2.0.0"]), Some(version("2.0.0")));
+        // Not a version the index no longer has, however many there are of it
+        assert_eq!(
+            alpha_at(&["0.5.0", "0.5.0", "0.5.0", "1.0.0"]),
+            Some(version("1.0.0"))
+        );
+        // The manifest's without any
+        assert_eq!(alpha_at(&[]), Some(version("2.0.0")));
+
+        // A game the index doesn't have, or the manifest disables, is left out
+        let worlds = editor_worlds(&index(), &manifest(), &games, &[]);
+        let found: Vec<_> = worlds.iter().map(|(game, _)| game.as_str()).collect();
+        assert_eq!(found, ["Alpha", "Beta"]);
+    }
+
+    #[rocket::async_test]
+    async fn test_queue_missing_definitions() {
+        let valkey = start_valkey();
+        let base = version("0.6.7");
+        let cache = OptionsCache::new(redis_pool(&valkey), base.clone());
+        let queue = OptionsGenQueue::builder("options_gen")
+            .with_default_partition("0.6.7")
+            .build(&valkey.url())
+            .await
+            .unwrap();
+        let scheduled = || async { queue.get_stats().await.unwrap().jobs_scheduled };
+        let alpha = ("Alpha".to_string(), ("alpha".to_string(), version("1.0.0")));
+        let beta = ("Beta".to_string(), ("beta".to_string(), version("1.0.0")));
+        let missing = [alpha.clone(), beta.clone()];
+
+        // No worker serves the base: nothing is queued
+        let mut without = GamesWithoutOptions::default();
+        queue_missing_definitions(&base, false, &missing, &queue, &cache, &mut without).await;
+        assert_eq!(without.unsupported_version, strings(&["Alpha", "Beta"]));
+        assert!(without.generating.is_empty());
+        assert_eq!(scheduled().await, 0);
+
+        // Beta's generation failed lately, Alpha's gets queued
+        cache
+            .mark_generation_failed(&base, "beta", &version("1.0.0"))
+            .await
+            .unwrap();
+        let mut without = GamesWithoutOptions::default();
+        queue_missing_definitions(&base, true, &missing, &queue, &cache, &mut without).await;
+        assert_eq!(without.generating, strings(&["Alpha"]));
+        assert_eq!(without.failed, strings(&["Beta"]));
+        assert_eq!(scheduled().await, 1);
+
+        // A later load finds Alpha queued, and doesn't queue it again
+        let mut without = GamesWithoutOptions::default();
+        queue_missing_definitions(&base, true, &[alpha], &queue, &cache, &mut without).await;
+        assert_eq!(without.generating, strings(&["Alpha"]));
+        assert_eq!(scheduled().await, 1);
     }
 }
