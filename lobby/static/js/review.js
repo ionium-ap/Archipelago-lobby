@@ -23,6 +23,7 @@
         { type: "contains", label: "contains", value: "text" },
         { type: "not_contains", label: "doesn't contain", value: "text" },
         { type: "regex", label: "matches the regex", value: "pattern" },
+        { type: "not_regex", label: "doesn't match the regex", value: "pattern" },
         { type: "count", label: "has a number of entries that", value: "count" },
         { type: "exists", label: "is set" },
         { type: "not_exists", label: "isn't set" },

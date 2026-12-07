@@ -39,6 +39,7 @@ pub enum RuleCheck {
     LessThan { value: i64 },
     Range { min: i64, max: i64 },
     Regex { pattern: String },
+    NotRegex { pattern: String },
     Contains { value: String },
     NotContains { value: String },
     Count { check: Box<RuleCheck> },
@@ -79,7 +80,7 @@ impl Predicate {
                 if path.trim().is_empty() {
                     return Err("Check predicate has an empty path");
                 }
-                if let RuleCheck::Regex { pattern } = check {
+                if let RuleCheck::Regex { pattern } | RuleCheck::NotRegex { pattern } = check {
                     if Regex::new(pattern).is_err() {
                         return Err("Invalid regex pattern");
                     }
@@ -311,7 +312,8 @@ fn check_random(
             min: rmin,
             max: rmax,
         } => max >= *rmin && min <= *rmax,
-        RuleCheck::Regex { .. } | RuleCheck::Contains { .. } => true,
+        // A roll could be a value that matches, and one that doesn't
+        RuleCheck::Regex { .. } | RuleCheck::NotRegex { .. } | RuleCheck::Contains { .. } => true,
         RuleCheck::Count { .. } | RuleCheck::NotContains { .. } => false,
         RuleCheck::Exists | RuleCheck::NotExists => unreachable!(),
     }
@@ -383,6 +385,14 @@ fn check_single_value(
         RuleCheck::Regex { pattern } => {
             let re = cached_regex(pattern)?;
             Ok(re.is_match(&yaml_value_as_string(val)))
+        }
+        // A value with text that the regex doesn't match. Unlike a `Not` around `Regex`, an option
+        // that isn't set, or has no text (a list), isn't flagged, and a weighted option or a roll
+        // is when any value it could roll doesn't match. The `regex` crate has no lookahead to
+        // say this in a pattern, which keeps matching linear in what it reads.
+        RuleCheck::NotRegex { pattern } => {
+            let re = cached_regex(pattern)?;
+            Ok(crate::yaml_value_as_string(val).is_some_and(|text| !re.is_match(&text)))
         }
         RuleCheck::Contains { value } => {
             if let Some(seq) = val.as_sequence() {
@@ -812,6 +822,48 @@ mod tests {
         };
         let result = evaluate_rule(&rule, &yaml, "Test", None);
         assert_eq!(result.outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn test_not_regex() {
+        let rule = Rule {
+            name: "Not a ganon goal".into(),
+            game: None,
+            when: None,
+            then: Predicate::Check {
+                path: "goal".into(),
+                check: RuleCheck::NotRegex {
+                    pattern: "^ganon".into(),
+                },
+            },
+            severity: Severity::Info,
+        };
+        let outcome = |raw: &str| evaluate_rule(&rule, &parse_yaml(raw), "Test", None).outcome;
+
+        assert_eq!(outcome("Test:\n  goal: pedestal\n"), Outcome::Fail);
+        assert_eq!(outcome("Test:\n  goal: ganon_pedestal\n"), Outcome::Pass);
+        // Any value it could roll that doesn't match
+        assert_eq!(
+            outcome("Test:\n  goal:\n    ganon: 1\n    pedestal: 1\n"),
+            Outcome::Fail
+        );
+        assert_eq!(
+            outcome("Test:\n  goal:\n    ganon: 1\n    pedestal: 0\n"),
+            Outcome::Pass
+        );
+        // A roll could be anything
+        assert_eq!(outcome("Test:\n  goal: random\n"), Outcome::Fail);
+        // Not set, or without text, isn't flagged
+        assert_eq!(outcome("Test:\n  mode: open\n"), Outcome::Pass);
+        assert_eq!(outcome("Test:\n  goal: [pedestal]\n"), Outcome::Pass);
+
+        let invalid = Predicate::Check {
+            path: "goal".into(),
+            check: RuleCheck::NotRegex {
+                pattern: "(".into(),
+            },
+        };
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

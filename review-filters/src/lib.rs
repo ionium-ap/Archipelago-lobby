@@ -115,7 +115,7 @@ fn validate_conditions(predicate: &Predicate, conditions: &mut usize) -> Result<
 
     match predicate {
         Predicate::Check { check, .. } => {
-            if let RuleCheck::Regex { pattern } = check {
+            if let RuleCheck::Regex { pattern } | RuleCheck::NotRegex { pattern } = check {
                 if pattern.len() > MAX_REGEX_LEN {
                     return Err(format!(
                         "Regexes can't be longer than {MAX_REGEX_LEN} characters"
