@@ -23,8 +23,8 @@ use rocket::{delete, get, post, put, State};
 use serde::{Deserialize, Serialize};
 
 use review_filters::{
-    builtin_rules, evaluate_yaml, ActiveFilter, Filter, FilterExport, FilterRef, GameOptions,
-    OptionDefinitions, RoomYaml, YamlEvaluation,
+    builtin_rules, evaluate_prepared, prepare_yaml, ActiveFilter, Filter, FilterExport, FilterRef,
+    GameOptions, OptionDefinitions, RoomYaml, YamlEvaluation,
 };
 use semver::Version;
 
@@ -34,7 +34,6 @@ use crate::index_manager::IndexManager;
 use crate::jobs::OptionsGenQueue;
 use crate::session::Session;
 use crate::views::options_gen::{queue_options_def, GenerationStatus, OptionName, OptionsCache};
-use crate::yaml::games_of_yaml;
 use crate::{Context, LobbyConfig, TplContext};
 
 /// How many filters reviewers can define for a room
@@ -353,8 +352,8 @@ const QUEUE_DEFINITIONS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What `yaml_options` needs of a YAML
 struct YamlGames<'a> {
-    /// The games it can roll, see `games_of_yaml`
-    games: Vec<String>,
+    /// The games filters are evaluated for, see `PreparedYaml::games`
+    games: &'a [String],
     /// The worlds it was validated with
     validated_with: &'a [(String, Version)],
 }
@@ -400,7 +399,7 @@ async fn yaml_options(
         let mut yaml_worlds = Vec::with_capacity(yamls.len());
         for yaml in yamls {
             let mut worlds = Vec::with_capacity(yaml.games.len());
-            for game in &yaml.games {
+            for game in yaml.games {
                 let Some((apworld, world)) = by_game.get(game.as_str()) else {
                     without.unknown.push(game.clone());
                     continue;
@@ -728,20 +727,22 @@ async fn review_data(
         .collect::<HashMap<_, _>>();
     drop(conn);
 
-    // Every YAML is read for its games, which is too slow for the async threads on a big room
-    let (yamls, games) = tokio::task::spawn_blocking(move || {
-        let games = yamls
+    // Each YAML is read once, here, which tells the games filters are evaluated for and so the
+    // options to look up, and is kept for the evaluation below. Reading them is too slow for
+    // the async threads on a big room.
+    let (yamls, prepared) = tokio::task::spawn_blocking(move || {
+        let prepared = yamls
             .iter()
-            .map(|(yaml, _)| games_of_yaml(yaml))
+            .map(|(yaml, _)| prepare_yaml(yaml.current_content(), &yaml.game))
             .collect::<Vec<_>>();
-        (yamls, games)
+        (yamls, prepared)
     })
     .await?;
-    let worlds = games
-        .into_iter()
+    let worlds = prepared
+        .iter()
         .zip(&yamls)
-        .map(|(games, (yaml, _))| YamlGames {
-            games,
+        .map(|(prepared, (yaml, _))| YamlGames {
+            games: prepared.games(),
             validated_with: &yaml.apworlds,
         })
         .collect::<Vec<_>>();
@@ -806,10 +807,12 @@ async fn review_data(
             })
             .collect::<Vec<_>>();
 
+        // Each prepared YAML is let go of once it's evaluated
         yamls
             .iter()
+            .zip(prepared)
             .zip(&options)
-            .map(|((yaml, owner_name), options)| {
+            .map(|(((yaml, owner_name), prepared), options)| {
                 let sha256 = content_sha256(yaml.current_content());
                 let mark = marks
                     .remove(&yaml.id)
@@ -819,9 +822,8 @@ async fn review_data(
                     player_name: yaml.player_name.clone(),
                     owner_name: owner_name.clone(),
                     owner_id: yaml.owner_id.to_string(),
-                    evaluation: evaluate_yaml(
-                        yaml.current_content(),
-                        &yaml.game,
+                    evaluation: evaluate_prepared(
+                        prepared,
                         &yaml.player_name,
                         &active,
                         options,

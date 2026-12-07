@@ -295,10 +295,56 @@ pub fn extract_game_names(yaml: &Value) -> Vec<String> {
     games
 }
 
-/// Evaluates filters on a YAML, after applying its triggers. `fallback_game` is used when the
-/// YAML doesn't say which games it can roll. `options` are those of the games known, which
-/// filters compare values with (see [`options`]). `room_yamls` are the players of the room,
-/// for the builtins that look at the whole room.
+/// A YAML read, with its triggers applied, for filters to be evaluated on, see
+/// [`prepare_yaml`]. Reading a YAML is most of the work of evaluating filters on it, and
+/// preparing it first tells which games need their options before it's evaluated.
+pub struct PreparedYaml {
+    /// The games filters are evaluated for
+    games: Vec<String>,
+    /// The YAML with its triggers applied, or why it couldn't be read
+    resolved: Result<Value, String>,
+}
+
+impl PreparedYaml {
+    /// The games filters are evaluated for, whose options they compare values with. None when
+    /// the YAML couldn't be read, as no filter is evaluated then.
+    pub fn games(&self) -> &[String] {
+        match self.resolved {
+            Ok(_) => &self.games,
+            Err(_) => &[],
+        }
+    }
+}
+
+/// Reads a YAML and applies its triggers. `fallback_game` is used when the YAML doesn't say
+/// which games it can roll.
+pub fn prepare_yaml(content: &str, fallback_game: &str) -> PreparedYaml {
+    let unreadable = |error: String| PreparedYaml {
+        games: vec![fallback_game.to_string()],
+        resolved: Err(error),
+    };
+    let parsed = match Value::load_from_str(content) {
+        Ok(docs) => docs.into_iter().find(|doc| doc.is_mapping()),
+        Err(e) => return unreadable(e.to_string()),
+    };
+    let Some(yaml) = parsed else {
+        return unreadable("The YAML has no options in it".into());
+    };
+
+    // With the games the triggers could set, and those they could replace
+    let (resolved, mut games) = triggers::resolve_triggers_and_games(&yaml);
+    if games.is_empty() {
+        games.push(fallback_game.to_string());
+    }
+
+    PreparedYaml {
+        games,
+        resolved: Ok(resolved),
+    }
+}
+
+/// Evaluates filters on a YAML, after applying its triggers. See [`prepare_yaml`] and
+/// [`evaluate_prepared`], which this does both of.
 pub fn evaluate_yaml(
     content: &str,
     fallback_game: &str,
@@ -307,29 +353,36 @@ pub fn evaluate_yaml(
     options: &OptionDefinitions,
     room_yamls: &[RoomYaml],
 ) -> YamlEvaluation {
-    let parsed = match Value::load_from_str(content) {
-        Ok(docs) => docs.into_iter().find(|doc| doc.is_mapping()),
-        Err(e) => {
+    evaluate_prepared(
+        prepare_yaml(content, fallback_game),
+        player_name,
+        filters,
+        options,
+        room_yamls,
+    )
+}
+
+/// Evaluates filters on a prepared YAML. `options` are those of the games known, which filters
+/// compare values with (see [`options`]). `room_yamls` are the players of the room, for the
+/// builtins that look at the whole room.
+pub fn evaluate_prepared(
+    prepared: PreparedYaml,
+    player_name: &str,
+    filters: &[ActiveFilter<'_>],
+    options: &OptionDefinitions,
+    room_yamls: &[RoomYaml],
+) -> YamlEvaluation {
+    let PreparedYaml { games, resolved } = prepared;
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => {
             return YamlEvaluation {
-                games: vec![fallback_game.to_string()],
+                games,
                 flags: vec![],
-                parse_error: Some(e.to_string()),
+                parse_error: Some(error),
             };
         }
     };
-    let Some(yaml) = parsed else {
-        return YamlEvaluation {
-            games: vec![fallback_game.to_string()],
-            flags: vec![],
-            parse_error: Some("The YAML has no options in it".into()),
-        };
-    };
-
-    // With the games the triggers could set, and those they could replace
-    let (resolved, mut games) = triggers::resolve_triggers_and_games(&yaml);
-    if games.is_empty() {
-        games.push(fallback_game.to_string());
-    }
     let multi_game = games.len() > 1;
 
     let mut flags = Vec::new();
@@ -550,6 +603,22 @@ B:
         // A list is picked from at random
         assert_eq!(games(" [A, B, A]"), vec!["A", "B"]);
         assert_eq!(games("\n  - A\n  - B"), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn test_prepared_games_are_those_evaluated() {
+        let prepared = prepare_yaml("name: P1\ngame: [A, B]\n", "Fallback");
+        assert_eq!(prepared.games(), ["A", "B"]);
+        // Without a game, the fallback is evaluated
+        let prepared = prepare_yaml("name: P1\n", "Fallback");
+        assert_eq!(prepared.games(), ["Fallback"]);
+        // Nothing is evaluated on a YAML that can't be read, so it needs no options, though
+        // the page shows the fallback as its game
+        let prepared = prepare_yaml("a: [", "Fallback");
+        assert!(prepared.games().is_empty());
+        let eval = evaluate_prepared(prepared, "P1", &[], &OptionDefinitions::new(), &[]);
+        assert_eq!(eval.games, vec!["Fallback"]);
+        assert!(eval.parse_error.is_some());
     }
 
     #[test]
