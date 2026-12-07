@@ -258,10 +258,22 @@ fn game_section_triggers(yaml: &Value) -> Vec<Trigger> {
 /// a trigger fires if any name it could roll names an option that could roll any of its
 /// results, and a percentage above zero always lets it.
 pub fn resolve_triggers(yaml: &Value) -> Value {
+    resolve_triggers_and_games(yaml).0
+}
+
+/// Applies the YAML's linked options and triggers like `resolve_triggers`, and lists the games
+/// the YAML could roll, once each. Archipelago rolls `game` after the linked options and the
+/// top-level triggers, so these are the games any of them could set, and the games from before
+/// each, which the YAML still has when it doesn't fire. The game sections' triggers run after
+/// the roll and can't change it.
+pub fn resolve_triggers_and_games(yaml: &Value) -> (Value, Vec<String>) {
     let mut current = yaml.clone();
+    let mut games = Vec::new();
+    add_games(&mut games, &current);
 
     for options in &linked_options(yaml) {
         apply_options(&mut current, options);
+        add_games(&mut games, &current);
     }
 
     let top_level: Vec<Trigger> = current
@@ -270,13 +282,23 @@ pub fn resolve_triggers(yaml: &Value) -> Value {
         .unwrap_or_default();
     for trigger in &top_level {
         apply_trigger(&mut current, trigger);
+        add_games(&mut games, &current);
     }
 
     for trigger in &game_section_triggers(&current) {
         apply_trigger(&mut current, trigger);
     }
 
-    current
+    (current, games)
+}
+
+/// Adds the games the YAML can roll as it stands to `games`, those not in it yet
+fn add_games(games: &mut Vec<String>, yaml: &Value) {
+    for game in crate::extract_game_names(yaml) {
+        if !games.contains(&game) {
+            games.push(game);
+        }
+    }
 }
 
 /// A section of the YAML: a game's, or the top level for `None`.

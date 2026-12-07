@@ -325,9 +325,8 @@ pub fn evaluate_yaml(
         };
     };
 
-    let resolved = triggers::resolve_triggers(&yaml);
-
-    let mut games = extract_game_names(&resolved);
+    // With the games the triggers could set, and those they could replace
+    let (resolved, mut games) = triggers::resolve_triggers_and_games(&yaml);
     if games.is_empty() {
         games.push(fallback_game.to_string());
     }
@@ -551,6 +550,60 @@ B:
         // A list is picked from at random
         assert_eq!(games(" [A, B, A]"), vec!["A", "B"]);
         assert_eq!(games("\n  - A\n  - B"), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn test_evaluate_checks_games_triggers_could_set() {
+        let f = filter(DEATH_LINK);
+        let filters = [custom("1", &f)];
+        let yaml = r#"
+name: P1
+game:
+  A: 1
+linked_options:
+  - name: never
+    percentage: 0
+    options:
+      null:
+        game: D
+  - name: sometimes
+    percentage: 10
+    options:
+      null:
+        +game:
+          E: 1
+triggers:
+  - option_category: A
+    option_name: mode
+    option_result: hard
+    options:
+      null:
+        game: B
+A:
+  mode: hard
+  death_link: true
+  triggers:
+    - option_category: A
+      option_name: mode
+      option_result: hard
+      options:
+        null:
+          game: C
+B:
+  death_link: true
+C:
+  death_link: true
+D:
+  death_link: true
+E:
+  death_link: true
+"#;
+        let eval = evaluate_yaml(yaml, "A", "P1", &filters, &OptionDefinitions::new(), &[]);
+        // A when nothing fires, E when the linked option does, and B when the trigger does.
+        // The game section's trigger runs after the game is rolled, and D's never fires.
+        assert_eq!(eval.games, vec!["A", "E", "B"]);
+        let flagged: Vec<_> = eval.flags.iter().map(|f| f.game.as_deref()).collect();
+        assert_eq!(flagged, vec![Some("A"), Some("E"), Some("B")]);
     }
 
     #[test]
