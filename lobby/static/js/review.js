@@ -394,8 +394,11 @@
             box.replaceChildren();
             return;
         }
+        // Each game once, as one can be in two lines when the room has it at two versions
+        const games = new Set(OPTIONS_MISSING.flatMap(({ key }) => missing[key] ?? [])).size;
+        const which = games === 1 ? "the above game" : `the above ${games} games`;
         box.replaceChildren(...lines, el("p", {
-            text: "For these games, filters compare named values as written, so a name doesn't match "
+            text: `For ${which}, filters compare named values as written, so a name doesn't match `
                 + "the number it stands for, and an expression doesn't match a YAML that leaves out "
                 + "an option it uses.",
         }));
