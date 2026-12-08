@@ -26,6 +26,7 @@ use semver::Version;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     str::FromStr,
     time::Duration,
 };
@@ -56,8 +57,35 @@ async fn get_default_player_name(session: &Session, ctx: &Context) -> String {
 }
 
 /// Option definitions never change for a given apworld version, the expiry is there to shed the
-/// ones nobody asks for anymore and to pick up fixes to the generator within a day.
+/// ones nobody asks for anymore. Reading one keeps it for as long again, so the ones in use stay;
+/// a change to what the generator writes needs a new key, or the keys cleared, to reach them.
 const OPTIONS_CACHE_TTL_SECS: u64 = 24 * 3600;
+
+/// How much longer than `OPTIONS_CACHE_TTL_SECS` a key is kept, at most, see `cache_ttl_secs`
+const OPTIONS_CACHE_JITTER_SECS: u64 = 24 * 3600;
+
+/// How long a cached definition, or what's made from it, is kept after it's written or read: a
+/// day, and up to another one that differs from key to key. What's cached together, like the
+/// games of a room or what the preload generates, then doesn't expire together and need
+/// generating again all at once. It's the same for a key every time, from a hash of it.
+fn cache_ttl_secs(key: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    OPTIONS_CACHE_TTL_SECS + hasher.finish() % OPTIONS_CACHE_JITTER_SECS
+}
+
+/// Reads a cached value and keeps it for as long again, see `cache_ttl_secs`
+async fn get_and_keep(
+    redis: &mut deadpool_redis::Connection,
+    key: &str,
+) -> redis::RedisResult<Option<Vec<u8>>> {
+    redis::cmd("GETEX")
+        .arg(key)
+        .arg("EX")
+        .arg(cache_ttl_secs(key))
+        .query_async(redis)
+        .await
+}
 
 /// How long the deadline of a job queued with `queue_options_def` is: a worker cancels it
 /// rather than run it after that
@@ -123,7 +151,7 @@ impl OptionsCache {
         version: &Version,
     ) -> anyhow::Result<Option<OptionsDef>> {
         let mut redis = self.redis_pool.get().await?;
-        let stored: Option<Vec<u8>> = redis.get(self.key(base, apworld_name, version)).await?;
+        let stored = get_and_keep(&mut redis, &self.key(base, apworld_name, version)).await?;
         let Some(stored) = stored else {
             return Ok(None);
         };
@@ -195,7 +223,7 @@ impl OptionsCache {
         let mut unreadable = false;
         {
             let mut redis = self.redis_pool.get().await?;
-            let stored: Option<Vec<u8>> = redis.get(&key).await?;
+            let stored = get_and_keep(&mut redis, &key).await?;
             if let Some(stored) = stored {
                 match serde_json::from_slice::<Option<T>>(&stored) {
                     Ok(derived) => return Ok(derived),
@@ -234,7 +262,7 @@ impl OptionsCache {
             set.arg(key)
                 .arg(serde_json::to_vec(&derived)?)
                 .arg("EX")
-                .arg(OPTIONS_CACHE_TTL_SECS);
+                .arg(cache_ttl_secs(key));
             if only_if_missing {
                 set.arg("NX");
             }
@@ -337,13 +365,10 @@ impl OptionsCache {
         version: &Version,
         options: &OptionsDef,
     ) -> anyhow::Result<()> {
+        let key = self.key(base, apworld_name, version);
         let mut redis = self.redis_pool.get().await?;
         redis
-            .set_ex::<_, _, ()>(
-                self.key(base, apworld_name, version),
-                encode_options_def(options)?,
-                OPTIONS_CACHE_TTL_SECS,
-            )
+            .set_ex::<_, _, ()>(&key, encode_options_def(options)?, cache_ttl_secs(&key))
             .await?;
         drop(redis);
 
@@ -1506,6 +1531,61 @@ mod tests {
         assert_eq!(difficulty.names["normal"], 1);
         // The default, `normal`, as the number it stands for
         assert_eq!(difficulty.default, Some(OptionDefault::Number(1)));
+    }
+
+    #[rocket::async_test]
+    async fn test_cached_options_expire_at_staggered_times_and_stay_while_read() {
+        let valkey = start_valkey();
+        let (_queue, cache) = lobby_process(&valkey).await;
+        let version = Version::new(1, 0, 0);
+        cache
+            .insert(&LEGACY, "world", &version, &test_options())
+            .await
+            .unwrap();
+
+        let keys = [
+            cache.key(&LEGACY, "world", &version),
+            cache.values_key(&LEGACY, "world", &version),
+            cache.names_key(&LEGACY, "world", &version),
+        ];
+        let range = OPTIONS_CACHE_TTL_SECS as i64
+            ..(OPTIONS_CACHE_TTL_SECS + OPTIONS_CACHE_JITTER_SECS) as i64;
+        let mut redis = pool_of(&cache).get().await.unwrap();
+        for key in &keys {
+            let ttl: i64 = redis.ttl(key).await.unwrap();
+            assert!(range.contains(&ttl), "{key}: {ttl}");
+        }
+
+        // As if they were about to expire, then read
+        for key in &keys {
+            redis.expire::<_, ()>(key, 10).await.unwrap();
+        }
+        cache
+            .get(&LEGACY, "world", &version)
+            .await
+            .unwrap()
+            .unwrap();
+        cache
+            .get_values(&LEGACY, "world", &version)
+            .await
+            .unwrap()
+            .unwrap();
+        cache
+            .get_names(&LEGACY, "world", &version)
+            .await
+            .unwrap()
+            .unwrap();
+        for key in &keys {
+            let ttl: i64 = redis.ttl(key).await.unwrap();
+            assert!(range.contains(&ttl), "{key}: {ttl}");
+        }
+
+        // Keys cached together expire at different times
+        let ttls = (0..100)
+            .map(|i| cache_ttl_secs(&format!("options_def:world{i}:1.0.0")))
+            .collect::<HashSet<_>>();
+        assert!(ttls.len() > 90);
+        assert!(ttls.iter().all(|ttl| range.contains(&(*ttl as i64))));
     }
 
     #[rocket::async_test]
