@@ -39,6 +39,10 @@ class YamlChecker:
 
         result = False
         err = "No game verified, check your yaml"
+        # How many locations the player has in each game the YAML can roll, as validation
+        # rolled its options: one roll, so a YAML with random options can get another count
+        # the next time. A game whose world wasn't created this far has none.
+        location_counts = {}
 
         for yaml in parsed_yamls:
             if 'game' not in yaml:
@@ -56,7 +60,9 @@ class YamlChecker:
             game = yaml['game']
             name = yaml['name']
             if isinstance(game, str):
-                result, err = check_yaml(game, name, yaml)
+                result, err, locations = check_yaml(game, name, yaml)
+                if locations is not None:
+                    location_counts[game] = locations
             else:
                 for game, weight in game.items():
                     if weight == 0:
@@ -66,12 +72,14 @@ class YamlChecker:
                     for yaml_game in yaml_for_game['game']:
                         yaml_for_game['game'][yaml_game] = 1 if yaml_game == game else 0
 
-                    result, err = check_yaml(game, name, yaml_for_game)
+                    result, err, locations = check_yaml(game, name, yaml_for_game)
                     if not result:
                         break
+                    if locations is not None:
+                        location_counts[game] = locations
 
         if result:
-            return {}
+            return {"location_counts": location_counts}
 
         return {"error": err}
 
@@ -163,9 +171,10 @@ def check_yaml(game, name, yaml):
         for option_name, option in DummyWorld.options_dataclass.type_hints.items():
             getattr(erargs, option_name)[2] = option(option.default)
 
-        # Skip generate_early for Zillion as it generates the level layout which is way too slow
+        # Skip generate_early for Zillion as it generates the level layout which is way too slow.
+        # Its locations aren't created then, so it has no count.
         if game in ["Zillion"]:
-            return True, "OK"
+            return True, "OK", None
 
         multiworld.set_options(erargs)
         multiworld.state = CollectionState(multiworld)
@@ -275,6 +284,8 @@ def check_yaml(game, name, yaml):
             multiworld.itempool[:] = new_items + old_items
 
         multiworld.link_items()
+
+        locations = count_locations(multiworld, 1)
     except Exception as e:
         span = trace.get_current_span()
         span.record_exception(e)
@@ -283,8 +294,14 @@ def check_yaml(game, name, yaml):
         traceback.print_exc()
 
 
-        return False, f"Validation error for {name} ({game}):\n{error}"
+        return False, f"Validation error for {name} ({game}):\n{error}", None
 
-    return True, "OK"
+    return True, "OK", locations
+
+
+def count_locations(multiworld, player):
+    """The player's locations that are checks. Events have no address. Generation stops before
+    fill here, so the few worlds that add locations later than `generate_basic` count fewer."""
+    return sum(1 for location in multiworld.get_locations(player) if location.address is not None)
 
 
