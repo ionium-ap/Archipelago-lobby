@@ -86,6 +86,7 @@ diesel::table! {
         locked -> Bool,
         ap_version -> Nullable<Text>,
         reviewer_list -> Array<Int8>,
+        discord_guild_id -> Nullable<Int8>,
     }
 }
 
@@ -116,6 +117,21 @@ diesel::table! {
         ap_version -> Text,
         reviewer_list -> Array<Int8>,
         review_disabled_builtins -> Array<Text>,
+        discord_guild_id -> Nullable<Int8>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use crate::db::types::sql::*;
+
+    yaml_guild_checks (yaml_id) {
+        yaml_id -> SqlYamlId,
+        room_id -> SqlRoomId,
+        guild_id -> Int8,
+        owner_id -> Int8,
+        status -> Text,
+        checked_at -> Timestamp,
     }
 }
 
@@ -186,6 +202,8 @@ diesel::joinable!(room_review_filters -> rooms (room_id));
 diesel::joinable!(room_templates -> discord_users (author_id));
 diesel::joinable!(rooms -> discord_users (author_id));
 diesel::joinable!(rooms -> room_templates (from_template_id));
+diesel::joinable!(yaml_guild_checks -> rooms (room_id));
+diesel::joinable!(yaml_guild_checks -> yamls (yaml_id));
 diesel::joinable!(yaml_review_comments -> rooms (room_id));
 diesel::joinable!(yaml_review_comments -> yamls (yaml_id));
 diesel::joinable!(yaml_review_marks -> rooms (room_id));
@@ -200,6 +218,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     room_review_filters,
     room_templates,
     rooms,
+    yaml_guild_checks,
     yaml_review_comments,
     yaml_review_marks,
     yamls,

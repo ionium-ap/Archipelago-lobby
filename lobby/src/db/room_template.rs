@@ -26,6 +26,8 @@ pub struct NewRoomTemplate<'a> {
     pub allow_unsupported: bool,
     pub yaml_limit_bypass_list: Vec<i64>,
     pub reviewer_list: Vec<i64>,
+    #[diesel(treat_none_as_null = true)]
+    pub discord_guild_id: Option<i64>,
     pub manifest: Json<Manifest>,
     pub show_apworlds: bool,
     pub global: bool,

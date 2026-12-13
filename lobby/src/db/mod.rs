@@ -7,6 +7,7 @@ use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
 mod gen;
+mod guild_check;
 mod json;
 mod pagination;
 mod review;
@@ -18,6 +19,7 @@ mod user;
 mod yaml;
 
 pub use gen::*;
+pub use guild_check::*;
 pub use json::Json;
 pub use pagination::{Paginate, Paginated};
 pub use review::*;

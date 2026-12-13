@@ -154,6 +154,71 @@ pub(crate) async fn list_open_rooms(
     Ok(Json(RoomListResponse { rooms }))
 }
 
+/// How many YAMLs `GET /api/guild_checks` lists when not asked for a number
+const DEFAULT_GUILD_CHECKS: i64 = 500;
+
+/// How many YAMLs `GET /api/guild_checks` lists at most, and `POST /api/guild_checks` takes the
+/// results of
+const MAX_GUILD_CHECKS: i64 = 1000;
+
+#[derive(Serialize)]
+pub struct PendingGuildChecksResponse {
+    checks: Vec<db::PendingGuildCheck>,
+}
+
+/// The YAMLs whose owners the Discord bot is asked to check against their room's Discord server,
+/// see `db::get_pending_guild_checks`. The bot sends what it found to `POST /api/guild_checks`.
+#[get("/guild_checks?<limit>")]
+#[tracing::instrument(skip(_session, ctx))]
+pub(crate) async fn pending_guild_checks(
+    _session: AdminSession,
+    limit: Option<i64>,
+    ctx: &State<Context>,
+) -> ApiResult<Json<PendingGuildChecksResponse>> {
+    let limit = limit
+        .unwrap_or(DEFAULT_GUILD_CHECKS)
+        .clamp(1, MAX_GUILD_CHECKS);
+    let mut conn = ctx.db_pool.get().await?;
+    let checks = db::get_pending_guild_checks(limit, &mut conn).await?;
+
+    Ok(Json(PendingGuildChecksResponse { checks }))
+}
+
+#[derive(Deserialize)]
+pub struct GuildCheckResultsRequest {
+    results: Vec<db::GuildCheckResult>,
+}
+
+#[derive(Serialize)]
+pub struct GuildCheckResultsResponse {
+    /// Results for YAMLs that were deleted since they were listed aren't stored
+    stored: usize,
+}
+
+/// What the Discord bot found about the owners of YAMLs `GET /api/guild_checks` listed. Each
+/// result repeats the `guild_id` and `owner_id` it was listed with: a result about a server
+/// or an owner the YAML no longer has is stored, but doesn't count, and the YAML is listed
+/// again.
+#[post("/guild_checks", data = "<request>")]
+#[tracing::instrument(skip(_session, request, ctx))]
+pub(crate) async fn record_guild_checks(
+    _session: AdminSession,
+    request: Json<GuildCheckResultsRequest>,
+    ctx: &State<Context>,
+) -> ApiResult<Json<GuildCheckResultsResponse>> {
+    if request.results.len() > MAX_GUILD_CHECKS as usize {
+        return Err(ApiError {
+            error: anyhow!("At most {MAX_GUILD_CHECKS} results can be sent at once"),
+            status: Status::BadRequest,
+        });
+    }
+
+    let mut conn = ctx.db_pool.get().await?;
+    let stored = db::record_guild_checks(&request.results, &mut conn).await?;
+
+    Ok(Json(GuildCheckResultsResponse { stored }))
+}
+
 #[get("/room/<room_id>")]
 #[tracing::instrument(skip(session, ctx))]
 pub(crate) async fn room_info(
@@ -850,6 +915,8 @@ pub fn routes() -> Vec<rocket::Route> {
         yaml_info,
         room_info,
         list_open_rooms,
+        pending_guild_checks,
+        record_guild_checks,
         bulk_yamls,
         refresh_patches,
         slots_passwords,

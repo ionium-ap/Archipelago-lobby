@@ -277,6 +277,15 @@ struct YamlReview {
     /// What a reviewer made of it, if one did
     mark: Option<MarkInfo>,
     comment_count: i64,
+    /// Whether its owner is in the room's Discord server, once the Discord bot checked. `None`
+    /// when the room has no server too.
+    membership: Option<MembershipInfo>,
+}
+
+#[derive(Serialize)]
+struct MembershipInfo {
+    status: db::GuildCheckStatus,
+    checked_at: NaiveDateTime,
 }
 
 #[derive(Serialize)]
@@ -308,6 +317,8 @@ struct ReviewData {
     yamls: Vec<YamlReview>,
     /// The games filters were evaluated on without their options, by why
     games_without_options: GamesWithoutOptions,
+    /// Whether the room has a Discord server its YAMLs' owners are checked against
+    checks_membership: bool,
 }
 
 /// The games of a room whose options aren't known, by why. Filters compare the named values of
@@ -744,6 +755,15 @@ async fn review_data(
         .await?
         .into_iter()
         .collect::<HashMap<_, _>>();
+    let guild_id = room.settings.discord_guild_id;
+    let mut guild_checks = match guild_id {
+        Some(_) => db::get_guild_checks(room_id, &mut conn)
+            .await?
+            .into_iter()
+            .map(|check| (check.yaml_id, check))
+            .collect::<HashMap<_, _>>(),
+        None => HashMap::new(),
+    };
     drop(conn);
 
     // Each YAML is read once, here, which tells the games filters are evaluated for and so the
@@ -836,6 +856,13 @@ async fn review_data(
                 let mark = marks
                     .remove(&yaml.id)
                     .and_then(|mark| MarkInfo::new(mark, &sha256));
+                let membership = guild_id.and_then(|guild_id| {
+                    let check = guild_checks.remove(&yaml.id)?;
+                    Some(MembershipInfo {
+                        status: check.current_status(guild_id, yaml.owner_id)?,
+                        checked_at: check.checked_at,
+                    })
+                });
                 YamlReview {
                     id: yaml.id,
                     player_name: yaml.player_name.clone(),
@@ -851,6 +878,7 @@ async fn review_data(
                     content_sha256: sha256,
                     mark,
                     comment_count: comment_counts.get(&yaml.id).copied().unwrap_or(0),
+                    membership,
                 }
             })
             .collect::<Vec<_>>()
@@ -862,6 +890,7 @@ async fn review_data(
         filters,
         yamls: reviews,
         games_without_options,
+        checks_membership: guild_id.is_some(),
     }))
 }
 

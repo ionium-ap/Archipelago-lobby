@@ -41,6 +41,9 @@ pub struct RoomSettingsForm<'a> {
     // A form from before there were reviewers doesn't have it
     #[field(default = "")]
     pub reviewer_list: &'a str,
+    // Nor does one from before the review checked Discord membership
+    #[field(default = "")]
+    pub discord_guild_id: &'a str,
     pub show_apworlds: bool,
     pub me: ManifestForm<'a>,
     pub meta_file: String,
@@ -75,6 +78,7 @@ impl<'a> RoomSettingsForm<'a> {
                 .filter_map(|id| i64::from_str(id).ok())
                 .collect(),
             reviewer_list: parse_discord_ids(self.reviewer_list),
+            discord_guild_id: parse_discord_guild_id(self.discord_guild_id)?,
             manifest: db::Json(manifest_from_form(&self.me, index)?),
             show_apworlds: self.show_apworlds,
             from_template_id,
@@ -100,6 +104,21 @@ pub fn parse_discord_ids(ids: &str) -> Vec<i64> {
         }
     }
     parsed
+}
+
+/// Reads the ID of the Discord server a room's uploaders are checked against. Empty is none.
+pub fn parse_discord_guild_id(id: &str) -> Result<Option<i64>> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    match i64::from_str(id) {
+        Ok(id) if id > 0 => Ok(Some(id)),
+        _ => Err(anyhow!(
+            "The Discord server should be the server's ID, a number, \"{id}\" isn't one. Discord shows it with \"Copy Server ID\" when developer mode is on."
+        )
+        .into()),
+    }
 }
 
 pub fn parse_date(date: &str, tz_offset: i32) -> Result<DateTime<Utc>> {
@@ -191,6 +210,8 @@ pub fn validate_room_form(room_form: &mut RoomSettingsForm<'_>) -> Result<()> {
         )
         .into());
     }
+
+    parse_discord_guild_id(room_form.discord_guild_id)?;
 
     room_form.meta_file = room_form.meta_file.trim().to_string();
     if !room_form.meta_file.is_empty() {
@@ -411,6 +432,20 @@ mod tests {
         assert_eq!(parse_discord_ids(""), Vec::<i64>::new());
         assert_eq!(parse_discord_ids("1,2"), vec![1, 2]);
         assert_eq!(parse_discord_ids(" 1 , 2, ,1,"), vec![1, 2]);
+    }
+
+    #[test]
+    fn test_parse_discord_guild_id() {
+        assert_eq!(parse_discord_guild_id("").unwrap(), None);
+        assert_eq!(parse_discord_guild_id("  ").unwrap(), None);
+        assert_eq!(
+            parse_discord_guild_id(" 1179125430237827114 ").unwrap(),
+            Some(1179125430237827114)
+        );
+        assert!(parse_discord_guild_id("my server").is_err());
+        assert!(parse_discord_guild_id("0").is_err());
+        assert!(parse_discord_guild_id("-5").is_err());
+        assert!(parse_discord_guild_id("1,2").is_err());
     }
 
     #[test]

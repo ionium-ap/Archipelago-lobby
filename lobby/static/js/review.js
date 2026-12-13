@@ -298,11 +298,81 @@
         return yaml.flags.filter((f) => f.outcome === "error" || SEVERITY_RANK[f.severity] >= min);
     }
 
-    function worstRank(flags, yaml) {
+    function worstRank(flags, yaml, membership) {
         if (yaml.parse_error) {
             return 3;
         }
-        return Math.max(-1, ...flags.map((f) => SEVERITY_RANK[f.severity]));
+        const severities = [...flags, membership].filter(Boolean).map((f) => SEVERITY_RANK[f.severity]);
+        return Math.max(-1, ...severities);
+    }
+
+    // == Discord membership ==
+
+    // What the Discord bot found about a YAML's owner that's flagged, by its status. A member
+    // isn't flagged, and why the bot couldn't check is said once for the room, above the table.
+    const MEMBERSHIP_FLAGS = {
+        not_member: {
+            severity: "error",
+            text: "Not in the Discord server",
+            detail: "The uploader isn't a member of the room's Discord server.",
+        },
+        pending: {
+            severity: "warning",
+            text: "Hasn't passed screening",
+            detail: "The uploader joined the room's Discord server, but hasn't passed its membership screening yet.",
+        },
+    };
+
+    // The membership flag of a YAML, if it has one that's shown
+    function membershipFlag(yaml) {
+        const flag = MEMBERSHIP_FLAGS[yaml.membership?.status];
+        if (!flag || SEVERITY_RANK[flag.severity] < SEVERITY_RANK[minSeverity.value]) {
+            return null;
+        }
+        return flag;
+    }
+
+    function membershipElement(yaml, flag) {
+        return el("span", {
+            class: `review-flag review-flag-${flag.severity}`,
+            title: `${flag.detail}\nChecked ${formatTime(yaml.membership.checked_at)}.`,
+            text: flag.text,
+        });
+    }
+
+    // Says which YAMLs the Discord bot hasn't checked the owners of, and why, for a room with a
+    // Discord server. Why it couldn't check is about the room, not about a YAML.
+    function renderMembership() {
+        const box = document.getElementById("review-membership");
+        const count = (status) => state.yamls.filter((y) => (y.membership?.status ?? null) === status).length;
+        const lines = [];
+        if (state.checks_membership) {
+            if (count("bot_not_in_guild")) {
+                lines.push(el("p", {
+                    class: "review-membership-problem",
+                    text: "The lobby's Discord bot isn't in this room's Discord server, so it can't "
+                        + "check who's in it. Someone who manages the server has to add the bot.",
+                }));
+            }
+            if (count("author_not_in_guild")) {
+                lines.push(el("p", {
+                    class: "review-membership-problem",
+                    text: "The room's owner isn't in this room's Discord server, so the lobby's Discord "
+                        + "bot doesn't say who's in it.",
+                }));
+            }
+            const unchecked = count(null);
+            if (unchecked) {
+                const yamls = unchecked === 1 ? "1 YAML hasn't" : `${unchecked} YAMLs haven't`;
+                lines.push(el("p", {
+                    text: `${yamls} been checked against the room's Discord server yet. The lobby's `
+                        + "Discord bot checks new YAMLs within a few minutes.",
+                }));
+            }
+        }
+
+        box.hidden = lines.length === 0;
+        box.replaceChildren(...lines);
     }
 
     // == Sorting ==
@@ -412,7 +482,8 @@
         let flagged = 0;
         for (const yaml of state.yamls) {
             const flags = shownFlags(yaml);
-            const isFlagged = flags.length > 0 || yaml.parse_error;
+            const membership = membershipFlag(yaml);
+            const isFlagged = flags.length > 0 || yaml.parse_error || membership;
             if (isFlagged) {
                 flagged++;
             }
@@ -426,7 +497,7 @@
             if (query && !haystack.includes(query)) {
                 continue;
             }
-            rows.push({ yaml, flags, rank: worstRank(flags, yaml) });
+            rows.push({ yaml, flags, membership, rank: worstRank(flags, yaml, membership) });
         }
 
         rows.sort((a, b) => {
@@ -435,6 +506,7 @@
         });
 
         renderOptionsMissing();
+        renderMembership();
 
         const reviewed = state.yamls.filter((y) => y.mark && !y.mark.changed).length;
         document.getElementById("review-summary").textContent =
@@ -456,7 +528,7 @@
             return;
         }
 
-        for (const { yaml, flags } of rows) {
+        for (const { yaml, flags, membership } of rows) {
             const flagCell = el("td", { class: "review-flag-list" });
             if (yaml.parse_error) {
                 flagCell.append(el("span", {
@@ -464,6 +536,9 @@
                     title: yaml.parse_error,
                     text: "Invalid YAML",
                 }));
+            }
+            if (membership) {
+                flagCell.append(membershipElement(yaml, membership));
             }
             for (const flag of flags) {
                 flagCell.append(flagElement(flag));

@@ -102,6 +102,10 @@
             <p class="form-hint">These people can see the room's Review tab, where filters flag YAMLs for a closer look. The room's owner can always see it.{% if !self.ty.is_room() %} Rooms made from this template start with them, but only your own rooms.{% endif %}</p>
             {% endif %}
 
+            <label for="discord_guild_id">Discord server for uploaders:</label>
+            <input {{ ro }} type="text" inputmode="numeric" name="room.discord_guild_id" id="discord_guild_id" value="{% if let Some(guild_id) = self.room.discord_guild_id %}{{ guild_id }}{% endif %}" placeholder="Server ID, empty for none">
+            <p class="form-hint">The Review tab flags YAMLs whose uploader isn't a member of this server. The lobby's Discord bot checks it, so it has to be in the server as well, and so does the room's owner.{% if !self.ty.is_room() %} Rooms made from this template start with it.{% endif %}</p>
+
             <input {{ ro }} type="checkbox" name = "room.is_bundle_room" id ="is_bundle_room" {% if self.room.is_bundle_room %} checked {% endif %}>
             <label for="is_bundle_room" title="test">Keep YAMLs bundled on upload</label>
 
