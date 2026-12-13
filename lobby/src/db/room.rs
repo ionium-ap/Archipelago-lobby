@@ -193,6 +193,7 @@ pub async fn update_room<'a>(
                 yamls::validation_status.eq(YamlValidationStatus::Unknown),
                 yamls::apworlds.eq(Vec::<(String, semver::Version)>::new()),
                 yamls::last_error.eq(Option::<String>::None),
+                yamls::location_counts.eq(None::<Json<super::LocationCounts>>),
                 yamls::last_validation_time.eq(now),
             ))
             .execute(conn)

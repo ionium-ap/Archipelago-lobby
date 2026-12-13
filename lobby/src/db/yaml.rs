@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::anyhow;
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -17,6 +17,10 @@ use crate::schema::{discord_users, rooms, yamls};
 
 use super::YamlValidationStatus;
 
+/// How many locations a YAML has in each game it can roll, by game name, as validation counted
+/// them. One roll of its options, so it's an approximation for a YAML with random options.
+pub type LocationCounts = BTreeMap<String, u32>;
+
 #[derive(Insertable, Debug)]
 #[diesel(table_name=yamls)]
 pub struct NewYaml<'a> {
@@ -32,6 +36,7 @@ pub struct NewYaml<'a> {
     pub apworlds: Vec<(String, Version)>,
     pub last_error: Option<String>,
     pub password: Option<&'a str>,
+    pub location_counts: Option<Json<LocationCounts>>,
 }
 
 #[derive(Debug, Selectable, Queryable, Serialize)]
@@ -56,6 +61,7 @@ pub struct Yaml {
     pub last_edited_by: Option<i64>,
     pub last_edited_by_name: Option<String>,
     pub last_edited_at: Option<NaiveDateTime>,
+    pub location_counts: Option<Json<LocationCounts>>,
 }
 
 #[derive(Clone, Debug, Selectable, Queryable)]
@@ -72,6 +78,7 @@ pub struct YamlWithoutContent {
     pub password: Option<String>,
     pub created_at: NaiveDateTime,
     pub last_edited_by_name: Option<String>,
+    pub location_counts: Option<Json<LocationCounts>>,
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -262,7 +269,10 @@ pub async fn reset_yaml_validation_status(
     conn: &mut AsyncPgConnection,
 ) -> Result<()> {
     diesel::update(yamls::table.find(yaml_id))
-        .set(yamls::validation_status.eq(YamlValidationStatus::Unknown))
+        .set((
+            yamls::validation_status.eq(YamlValidationStatus::Unknown),
+            yamls::location_counts.eq(None::<Json<LocationCounts>>),
+        ))
         .execute(conn)
         .await?;
 
@@ -275,19 +285,25 @@ pub async fn reset_yaml_validation_status_for_room(
     conn: &mut AsyncPgConnection,
 ) -> Result<()> {
     diesel::update(yamls::table.filter(yamls::room_id.eq(room_id)))
-        .set(yamls::validation_status.eq(YamlValidationStatus::Unknown))
+        .set((
+            yamls::validation_status.eq(YamlValidationStatus::Unknown),
+            yamls::location_counts.eq(None::<Json<LocationCounts>>),
+        ))
         .execute(conn)
         .await?;
 
     Ok(())
 }
 
+/// Stores how validating a YAML went. `location_counts` is what the worker counted, and `None`
+/// for anything but a validation that succeeded and counted.
 #[tracing::instrument(skip(conn))]
 pub async fn update_yaml_status(
     yaml_id: YamlId,
     validation_status: YamlValidationStatus,
     error: Option<String>,
     apworlds: Vec<(String, Version)>,
+    location_counts: Option<LocationCounts>,
     validation_time: DateTime<Utc>,
     conn: &mut AsyncPgConnection,
 ) -> Result<()> {
@@ -296,6 +312,7 @@ pub async fn update_yaml_status(
             yamls::validation_status.eq(validation_status),
             yamls::apworlds.eq(apworlds),
             yamls::last_error.eq(error),
+            yamls::location_counts.eq(location_counts.map(Json)),
             yamls::last_validation_time.eq(validation_time.naive_utc()),
         ))
         .execute(conn)
@@ -384,6 +401,7 @@ pub async fn update_yaml_edited_content(
     validation_status: YamlValidationStatus,
     apworlds: Vec<(String, Version)>,
     last_error: Option<String>,
+    location_counts: Option<LocationCounts>,
     last_edited_by: i64,
     last_edited_by_name: &str,
     last_edited_at: NaiveDateTime,
@@ -398,6 +416,7 @@ pub async fn update_yaml_edited_content(
             yamls::validation_status.eq(validation_status),
             yamls::apworlds.eq(apworlds),
             yamls::last_error.eq(last_error),
+            yamls::location_counts.eq(location_counts.map(Json)),
             yamls::last_edited_by.eq(Some(last_edited_by)),
             yamls::last_edited_by_name.eq(Some(last_edited_by_name)),
             yamls::last_edited_at.eq(Some(last_edited_at)),

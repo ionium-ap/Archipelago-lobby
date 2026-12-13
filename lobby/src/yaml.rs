@@ -98,6 +98,7 @@ pub struct YamlValidationResult<'a> {
     pub error: Option<String>,
     pub unsupported_games: Vec<String>,
     pub disabled_games: Vec<String>,
+    pub location_counts: Option<db::LocationCounts>,
 }
 
 #[tracing::instrument(skip_all)]
@@ -149,7 +150,7 @@ pub async fn parse_and_validate_yamls_for_room<'a>(
 
         let game_name = validate_game(&parsed.game)?;
 
-        let (apworlds, validation_status, error, unsupported_games) =
+        let (apworlds, validation_status, error, unsupported_games, location_counts) =
             if room.settings.yaml_validation {
                 let validation_result = validate_yaml(
                     document,
@@ -162,12 +163,22 @@ pub async fn parse_and_validate_yamls_for_room<'a>(
                 .await?;
 
                 match validation_result {
-                    YamlValidationJobResult::Success(apworlds) => {
-                        (apworlds, YamlValidationStatus::Validated, None, vec![])
-                    }
+                    YamlValidationJobResult::Success(apworlds, location_counts) => (
+                        apworlds,
+                        YamlValidationStatus::Validated,
+                        None,
+                        vec![],
+                        location_counts,
+                    ),
                     YamlValidationJobResult::Failure(apworlds, error) => {
                         if room.settings.allow_invalid_yamls {
-                            (apworlds, YamlValidationStatus::Failed, Some(error), vec![])
+                            (
+                                apworlds,
+                                YamlValidationStatus::Failed,
+                                Some(error),
+                                vec![],
+                                None,
+                            )
                         } else {
                             Err(anyhow::anyhow!(error))?
                         }
@@ -180,11 +191,12 @@ pub async fn parse_and_validate_yamls_for_room<'a>(
                             YamlValidationStatus::Unsupported,
                             Some(error),
                             unsupported_games,
+                            None,
                         )
                     }
                 }
             } else {
-                (vec![], YamlValidationStatus::Unknown, None, vec![])
+                (vec![], YamlValidationStatus::Unknown, None, vec![], None)
             };
 
         let index = index_manager.index_for(&room.ap_version).await?;
@@ -203,6 +215,7 @@ pub async fn parse_and_validate_yamls_for_room<'a>(
             error,
             unsupported_games,
             disabled_games,
+            location_counts,
         });
 
         own_games_nb += 1;
@@ -290,7 +303,8 @@ pub(crate) fn validate_game(game: &YamlGame) -> Result<String> {
 pub type ApworldsErrorsUnsupported = (Vec<(String, Version)>, Vec<String>, Vec<String>);
 
 pub enum YamlValidationJobResult {
-    Success(Vec<(String, Version)>),
+    /// With what the worker counted, if it counted
+    Success(Vec<(String, Version)>, Option<db::LocationCounts>),
     Failure(Vec<(String, Version)>, String),
     Unsupported(Vec<String>),
 }
@@ -358,12 +372,17 @@ pub(crate) async fn validate_yaml(
         return Ok(YamlValidationJobResult::Failure(params.apworlds, error));
     }
 
-    yaml_validation_queue.delete_job_result(job_id).await?;
     assert_eq!(status, JobStatus::Success);
+    let result = yaml_validation_queue.get_job_result(job_id).await?;
+    yaml_validation_queue.delete_job_result(job_id).await?;
+    let location_counts = result.and_then(|r| r.location_counts);
 
     // TODO: Maybe show warnings from validation?
 
-    Ok(YamlValidationJobResult::Success(params.apworlds))
+    Ok(YamlValidationJobResult::Success(
+        params.apworlds,
+        location_counts,
+    ))
 }
 
 pub fn get_ap_player_name<'a>(
@@ -582,6 +601,7 @@ pub async fn queue_yaml_validation(
             db::YamlValidationStatus::Failed,
             Some("Internal error: YAML content could not be reparsed".to_string()),
             vec![],
+            None,
             Utc::now(),
             conn,
         )
@@ -611,6 +631,7 @@ pub async fn queue_yaml_validation(
                 db::YamlValidationStatus::Unsupported,
                 Some(error),
                 vec![],
+                None,
                 Utc::now(),
                 conn,
             )

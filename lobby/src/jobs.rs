@@ -43,6 +43,9 @@ pub struct YamlValidationParams {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct YamlValidationResponse {
     pub error: Option<String>,
+    /// Sent with a success, by workers from when validation counted locations
+    #[serde(default)]
+    pub location_counts: Option<db::LocationCounts>,
 }
 
 pub type YamlValidationQueue = WorkQueue<YamlValidationParams, YamlValidationResponse>;
@@ -311,15 +314,21 @@ pub fn get_yaml_validation_callback(
                     }
                 }
 
-                let (status, error) = match result.status {
-                    wq::JobStatus::Success => (YamlValidationStatus::Validated, None),
+                let (status, error, location_counts) = match result.status {
+                    wq::JobStatus::Success => (
+                        YamlValidationStatus::Validated,
+                        None,
+                        result.result.and_then(|r| r.location_counts),
+                    ),
                     wq::JobStatus::Failure => (
                         YamlValidationStatus::Failed,
                         result.result.and_then(|r| r.error),
+                        None,
                     ),
                     wq::JobStatus::InternalError => (
                         YamlValidationStatus::Failed,
                         Some("Internal error".to_string()),
+                        None,
                     ),
                     _ => unreachable!(),
                 };
@@ -329,6 +338,7 @@ pub fn get_yaml_validation_callback(
                     status,
                     error.clone(),
                     desc.params.apworlds,
+                    location_counts,
                     desc.submitted_at,
                     &mut conn,
                 )
@@ -462,7 +472,7 @@ mod tests {
 
     use semver::Version;
 
-    use super::{GenerationParams, OptionsGenParams, YamlValidationParams};
+    use super::{GenerationParams, OptionsGenParams, YamlValidationParams, YamlValidationResponse};
 
     // Jobs enqueued by a lobby from before jobs named a version are still in the queues when
     // this one starts, and it has to read them to hand them out and to resolve them.
@@ -496,5 +506,27 @@ mod tests {
         };
         let sent = serde_json::to_value(&params).unwrap();
         assert_eq!(sent["ap_version"], "0.6.8");
+    }
+
+    // Workers are updated apart from the lobby: one from before validation counted locations
+    // sends no counts, and its results still have to be read
+    #[test]
+    fn test_validation_results_with_and_without_location_counts() {
+        let old: YamlValidationResponse = serde_json::from_str(r#"{"error": null}"#).unwrap();
+        assert!(old.location_counts.is_none());
+
+        let failed: YamlValidationResponse =
+            serde_json::from_str(r#"{"error": "Validation error"}"#).unwrap();
+        assert_eq!(failed.error.as_deref(), Some("Validation error"));
+        assert!(failed.location_counts.is_none());
+
+        let counted: YamlValidationResponse = serde_json::from_str(
+            r#"{"location_counts": {"A Short Hike": 131, "ChecksFinder": 25}}"#,
+        )
+        .unwrap();
+        let counts = counted.location_counts.unwrap();
+        assert_eq!(counts["A Short Hike"], 131);
+        assert_eq!(counts["ChecksFinder"], 25);
+        assert!(counted.error.is_none());
     }
 }

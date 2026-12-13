@@ -40,6 +40,9 @@ pub struct YamlInfo {
     slot_number: usize,
     has_patch: bool,
     created_at: NaiveDateTime,
+    /// How many locations the YAML has in each game it can roll, as validation counted them.
+    /// Null when it wasn't counted.
+    location_counts: Option<db::LocationCounts>,
 }
 
 #[derive(Serialize)]
@@ -270,6 +273,7 @@ pub(crate) async fn room_info(
                 slot_number: *slot_map.get(&yaml.id).unwrap() + 1,
                 has_patch: yaml.patch.is_some(),
                 created_at: yaml.created_at,
+                location_counts: yaml.location_counts.map(|counts| counts.0),
             })
             .collect(),
         server_info: room_server_info.map(|info| RoomServerInfo {
@@ -764,13 +768,21 @@ pub(crate) async fn edit_yaml(
             status: Status::InternalServerError,
         })?;
 
-        let (apworlds, validation_status, last_error) = match validation_result {
-            YamlValidationJobResult::Success(apworlds) => {
-                (apworlds, db::YamlValidationStatus::Validated, None)
-            }
+        let (apworlds, validation_status, last_error, location_counts) = match validation_result {
+            YamlValidationJobResult::Success(apworlds, location_counts) => (
+                apworlds,
+                db::YamlValidationStatus::Validated,
+                None,
+                location_counts,
+            ),
             YamlValidationJobResult::Failure(apworlds, error) => {
                 if room.settings.allow_invalid_yamls {
-                    (apworlds, db::YamlValidationStatus::Failed, Some(error))
+                    (
+                        apworlds,
+                        db::YamlValidationStatus::Failed,
+                        Some(error),
+                        None,
+                    )
                 } else {
                     return Err(ApiError {
                         error: anyhow!("Validation failed: {}", error),
@@ -780,7 +792,12 @@ pub(crate) async fn edit_yaml(
             }
             YamlValidationJobResult::Unsupported(games) => {
                 let error = format!("Unsupported apworlds: {}", games.join(", "));
-                (vec![], db::YamlValidationStatus::Unsupported, Some(error))
+                (
+                    vec![],
+                    db::YamlValidationStatus::Unsupported,
+                    Some(error),
+                    None,
+                )
             }
         };
 
@@ -796,6 +813,7 @@ pub(crate) async fn edit_yaml(
             validation_status,
             apworlds,
             last_error,
+            location_counts,
             req.edited_by,
             &req.edited_by_name,
             Utc::now().naive_utc(),
@@ -814,6 +832,7 @@ pub(crate) async fn edit_yaml(
             DbJson(features),
             db::YamlValidationStatus::Unknown,
             vec![],
+            None,
             None,
             req.edited_by,
             &req.edited_by_name,

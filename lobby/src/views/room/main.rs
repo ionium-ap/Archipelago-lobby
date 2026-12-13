@@ -232,6 +232,7 @@ async fn upload_yaml(
                 apworlds,
                 error,
                 validation_status,
+                location_counts,
                 ..
             } in games
             {
@@ -248,6 +249,7 @@ async fn upload_yaml(
                     last_error: error,
                     bundle_id,
                     password: None,
+                    location_counts: location_counts.map(Json),
                 };
 
                 db::add_yaml_to_room(new_yaml, conn).await?;
