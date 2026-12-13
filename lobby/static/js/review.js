@@ -259,7 +259,9 @@
     const onlyFlagged = document.getElementById("review-only-flagged");
     const minSeverity = document.getElementById("review-min-severity");
     const statusFilter = document.getElementById("review-status-filter");
-    for (const input of [search, onlyFlagged, minSeverity, statusFilter]) {
+    const locationsMin = document.getElementById("review-locations-min");
+    const locationsMax = document.getElementById("review-locations-max");
+    for (const input of [search, onlyFlagged, minSeverity, statusFilter, locationsMin, locationsMax]) {
         input.addEventListener("input", renderResults);
     }
 
@@ -375,6 +377,75 @@
         box.replaceChildren(...lines);
     }
 
+    // == Location counts ==
+
+    // How many locations a YAML has in each game it can roll, as validation counted them: one
+    // roll of its options. Empty when it wasn't counted.
+    function locationCounts(yaml) {
+        return Object.values(yaml.location_counts ?? {});
+    }
+
+    // The most a YAML can have, for sorting and the room's total. -1 when it wasn't counted.
+    function mostLocations(yaml) {
+        return Math.max(-1, ...locationCounts(yaml));
+    }
+
+    const formatCount = (count) => count.toLocaleString();
+
+    function locationCell(yaml) {
+        const counts = Object.entries(yaml.location_counts ?? {});
+        if (counts.length === 0) {
+            return el("td", {
+                class: "shrink review-number review-uncounted",
+                text: "?",
+                title: "Not counted: the YAML wasn't validated, didn't pass, or was validated before the lobby counted locations",
+            });
+        }
+        const values = counts.map(([, count]) => count);
+        const fewest = Math.min(...values);
+        const most = Math.max(...values);
+        return el("td", {
+            class: "shrink review-number",
+            text: fewest === most ? formatCount(most) : `${formatCount(fewest)} to ${formatCount(most)}`,
+            // A YAML that can roll several games says which has how many
+            title: counts.length > 1
+                ? counts.map(([game, count]) => `${game}: ${formatCount(count)}`).join("\n")
+                : null,
+        });
+    }
+
+    // A bound of the range of the toolbar, null when it's empty
+    function locationBound(input) {
+        if (input.value.trim() === "") {
+            return null;
+        }
+        const value = Number(input.value);
+        return Number.isFinite(value) ? value : null;
+    }
+
+    // Whether a game the YAML can roll has a count in the range of the toolbar. A YAML that
+    // wasn't counted isn't in a range, so it's left out while either bound is set.
+    function inLocationRange(yaml) {
+        const min = locationBound(locationsMin);
+        const max = locationBound(locationsMax);
+        if (min === null && max === null) {
+            return true;
+        }
+        return locationCounts(yaml).some((count) => (min === null || count >= min) && (max === null || count <= max));
+    }
+
+    // The room's locations, for the summary: the most each counted YAML can have
+    function locationSummary() {
+        const counted = state.yamls.filter((yaml) => locationCounts(yaml).length > 0);
+        if (counted.length === 0) {
+            return "";
+        }
+        const total = counted.reduce((sum, yaml) => sum + mostLocations(yaml), 0);
+        const upTo = counted.some((yaml) => locationCounts(yaml).length > 1) ? "up to " : "";
+        const of = counted.length === state.yamls.length ? "" : ` in ${counted.length} of ${state.yamls.length} YAMLs`;
+        return `, ${upTo}${formatCount(total)} locations${of}`;
+    }
+
     // == Sorting ==
 
     // What's left to look at first, YAMLs marked OK last. The table is in this order unless a
@@ -393,6 +464,8 @@
     const SORTS = {
         player: byText((y) => y.player_name),
         game: byText((y) => y.games.join(", ")),
+        // Fewest first, by the most a YAML can have. The ones not counted come first.
+        locations: (a, b) => mostLocations(a.yaml) - mostLocations(b.yaml),
         owner: byText((y) => y.owner_name),
         // Least severe first, then fewest
         flags: (a, b) => a.rank - b.rank || a.flags.length - b.flags.length,
@@ -520,6 +593,9 @@
             if (query && !haystack.includes(query)) {
                 continue;
             }
+            if (!inLocationRange(yaml)) {
+                continue;
+            }
             rows.push({ yaml, flags, membership, rank: worstRank(flags, yaml, membership) });
         }
 
@@ -530,7 +606,7 @@
 
         const reviewed = state.yamls.filter((y) => y.mark && !y.mark.changed).length;
         document.getElementById("review-summary").textContent =
-            `${flagged} of ${state.yamls.length} YAMLs flagged, ${reviewed} reviewed`;
+            `${flagged} of ${state.yamls.length} YAMLs flagged, ${reviewed} reviewed${locationSummary()}`;
         document.getElementById("review-tab-count-yamls").textContent =
             flagged ? `(${flagged} flagged)` : "";
 
@@ -544,7 +620,7 @@
             const text = state.yamls.length === 0
                 ? "There are no YAMLs in this room yet."
                 : "No YAML matches.";
-            body.append(el("tr", {}, el("td", { colspan: 6, text })));
+            body.append(el("tr", {}, el("td", { colspan: 7, text })));
             return;
         }
 
@@ -567,6 +643,7 @@
             body.append(el("tr", { "data-yaml-id": yaml.id, class: isDone(yaml) ? "review-done" : null },
                 el("td", { text: yaml.player_name }),
                 el("td", { text: yaml.games.join(", ") }),
+                locationCell(yaml),
                 el("td", { text: yaml.owner_name, title: yaml.owner_id }),
                 flagCell,
                 el("td", { class: "shrink review-mark-cell" }, markControl(yaml)),

@@ -41,6 +41,13 @@
                 <option value="error">error</option>
             </select>
         </label>
+        {# A YAML is shown when a game it can roll has a count in the range. One without a count
+           is left out while either bound is set, see `review.js` #}
+        <span class="review-option review-location-range">Locations
+            <input type="number" id="review-locations-min" min="0" step="1" placeholder="min" aria-label="At least this many locations">
+            to
+            <input type="number" id="review-locations-max" min="0" step="1" placeholder="max" aria-label="At most this many locations">
+        </span>
         <label class="review-option">Review
             <select id="review-status-filter">
                 <option value="">any</option>
@@ -63,6 +70,7 @@
             <tr>
                 <th data-sort-key="player" tabindex="0">Player</th>
                 <th data-sort-key="game" tabindex="0">Game</th>
+                <th class="shrink" data-sort-key="locations" tabindex="0" title="As validation counted them, from one roll of the YAML's options">Locations</th>
                 <th data-sort-key="owner" tabindex="0">Uploaded by</th>
                 <th data-sort-key="flags" tabindex="0">Flags</th>
                 <th class="shrink" data-sort-key="review" tabindex="0">Review</th>
@@ -70,7 +78,7 @@
             </tr>
         </thead>
         <tbody id="review-results-body">
-            <tr><td colspan="6">Loading…</td></tr>
+            <tr><td colspan="7">Loading…</td></tr>
         </tbody>
     </table>
     </div>

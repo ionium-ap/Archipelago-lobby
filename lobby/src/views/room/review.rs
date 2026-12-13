@@ -280,6 +280,9 @@ struct YamlReview {
     /// Whether its owner is in the room's Discord server, once the Discord bot checked. `None`
     /// when the room has no server too.
     membership: Option<MembershipInfo>,
+    /// How many locations it has in each game it can roll, as validation counted them, if it
+    /// did
+    location_counts: Option<db::LocationCounts>,
 }
 
 #[derive(Serialize)]
@@ -879,6 +882,7 @@ async fn review_data(
                     mark,
                     comment_count: comment_counts.get(&yaml.id).copied().unwrap_or(0),
                     membership,
+                    location_counts: yaml.location_counts.as_ref().map(|counts| counts.0.clone()),
                 }
             })
             .collect::<Vec<_>>()
