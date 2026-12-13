@@ -38,6 +38,7 @@
         { type: "at_least", label: "At least" },
         { type: "not", label: "Not" },
         { type: "expression", label: "Expression" },
+        { type: "locations", label: "Location count" },
     ];
 
     let state = { builtins: [], filters: [], yamls: [] };
@@ -1412,6 +1413,9 @@
 
         if (pred.type === "check") {
             header.append(...checkFields(pred));
+        } else if (pred.type === "locations") {
+            // The count is a number, compared like the number of entries of an option
+            header.append(...numericCheckFields(pred));
         } else if (pred.type === "expression") {
             const expression = el("input", {
                 type: "text", value: pred.expression ?? "", class: "rf-expression",
@@ -1480,6 +1484,11 @@
                 return pred.type === "expression"
                     ? pred
                     : (children.find((c) => c.type === "expression") ?? { type: "expression", expression: "" });
+            case "locations":
+                return pred.type === "locations"
+                    ? pred
+                    : (children.find((c) => c.type === "locations")
+                        ?? { type: "locations", check: { type: "greater_than", value: 0 } });
             case "at_least":
                 return { type: "at_least", count: 1, predicates: children };
             default:
@@ -1548,24 +1557,31 @@
                 ];
             case "pattern":
                 return [textInput(check.pattern, (v) => { check.pattern = v; })];
-            case "count": {
-                const inner = check.check;
-                const select = el("select", {},
-                    COUNT_CHECKS.map((t) => el("option", {
-                        value: t, text: CHECKS.find((c) => c.type === t).label, selected: t === inner.type,
-                    })));
-                const innerValues = el("span", { class: "rf-values" });
-                const renderInner = () => innerValues.replaceChildren(...countValueFields(check.check));
-                select.addEventListener("change", () => {
-                    check.check = convertCheck(check.check, select.value);
-                    renderInner();
-                });
-                renderInner();
-                return [select, innerValues];
-            }
+            case "count":
+                return numericCheckFields(check);
             default:
                 return [];
         }
+    }
+
+    // The inputs of a numeric comparison: the `check` of `holder`, which is a count check or
+    // a location count condition. One that isn't numeric, from JSON, starts over.
+    function numericCheckFields(holder) {
+        if (typeof holder.check !== "object" || holder.check === null || !COUNT_CHECKS.includes(holder.check.type)) {
+            holder.check = { type: "greater_than", value: 0 };
+        }
+        const select = el("select", {},
+            COUNT_CHECKS.map((t) => el("option", {
+                value: t, text: CHECKS.find((c) => c.type === t).label, selected: t === holder.check.type,
+            })));
+        const values = el("span", { class: "rf-values" });
+        const renderValues = () => values.replaceChildren(...countValueFields(holder.check));
+        select.addEventListener("change", () => {
+            holder.check = convertCheck(holder.check, select.value);
+            renderValues();
+        });
+        renderValues();
+        return [select, values];
     }
 
     // The number of entries is compared with numbers, but `equals` keeps its value as text
@@ -1596,8 +1612,8 @@
         return elmt;
     }
 
-    // Makes the values of a check the types the server takes, for checks written as JSON:
-    // text for equals and contains, integers for comparisons, a numeric check for count
+    // Makes the values of a check the types the server takes, for checks written as JSON: text
+    // for equals and contains, integers for comparisons. `numericCheckFields` sees to count's.
     function normalizeCheck(check) {
         const spec = CHECKS.find((c) => c.type === check.type);
         switch (spec.value) {
@@ -1613,11 +1629,6 @@
                 break;
             case "pattern":
                 check.pattern = check.pattern === undefined || check.pattern === null ? "" : String(check.pattern);
-                break;
-            case "count":
-                if (typeof check.check !== "object" || check.check === null || !COUNT_CHECKS.includes(check.check.type)) {
-                    check.check = { type: "greater_than", value: 0 };
-                }
                 break;
         }
     }

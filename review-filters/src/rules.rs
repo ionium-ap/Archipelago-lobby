@@ -71,6 +71,24 @@ pub enum Predicate {
     Expression {
         expression: String,
     },
+    /// Compares how many locations the YAML has in the game, as validation counted them, with
+    /// a numeric comparison like `Count`'s. A YAML whose locations weren't counted can't be
+    /// told about, see [`NoLocationCount`].
+    Locations {
+        check: RuleCheck,
+    },
+}
+
+/// Whether a check compares numbers, which is what a count can be compared with
+fn validate_count_check(check: &RuleCheck) -> Result<(), &'static str> {
+    match check {
+        RuleCheck::Equals { .. }
+        | RuleCheck::NotEquals { .. }
+        | RuleCheck::GreaterThan { .. }
+        | RuleCheck::LessThan { .. }
+        | RuleCheck::Range { .. } => Ok(()),
+        _ => Err("Count check must use a numeric comparison"),
+    }
 }
 
 impl Predicate {
@@ -86,17 +104,12 @@ impl Predicate {
                     }
                 }
                 if let RuleCheck::Count { check: inner } = check {
-                    match inner.as_ref() {
-                        RuleCheck::Equals { .. }
-                        | RuleCheck::NotEquals { .. }
-                        | RuleCheck::GreaterThan { .. }
-                        | RuleCheck::LessThan { .. }
-                        | RuleCheck::Range { .. } => {}
-                        _ => return Err("Count check must use a numeric comparison"),
-                    }
+                    validate_count_check(inner)?;
                 }
                 Ok(())
             }
+            Predicate::Locations { check } => validate_count_check(check)
+                .map_err(|_| "A location count must use a numeric comparison"),
             Predicate::And { predicates } | Predicate::Or { predicates } => {
                 for p in predicates {
                     p.validate()?;
@@ -464,14 +477,48 @@ fn evaluate_check(val: &Value, check: &RuleCheck, option: Option<&OptionValues>)
     check_single_value(val, check, option)
 }
 
+/// What evaluating a [`Predicate::Locations`] gives on a YAML whose locations weren't counted.
+/// It's not the filter's fault: a rule that only this keeps from being settled is skipped,
+/// where another error makes it a broken filter (see [`evaluate_rule_with_locations`]).
+#[derive(Debug)]
+pub struct NoLocationCount;
+
+impl std::fmt::Display for NoLocationCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The YAML's locations weren't counted")
+    }
+}
+
+impl std::error::Error for NoLocationCount {}
+
+fn is_no_location_count(error: &anyhow::Error) -> bool {
+    error.is::<NoLocationCount>()
+}
+
+/// The error a group of conditions reports when several of them can't be evaluated: the first
+/// one, unless it's only a missing location count and another is a real error
+fn keep_error(kept: Option<anyhow::Error>, error: anyhow::Error) -> Option<anyhow::Error> {
+    match kept {
+        Some(kept) if is_no_location_count(&kept) && !is_no_location_count(&error) => Some(error),
+        Some(kept) => Some(kept),
+        None => Some(error),
+    }
+}
+
 /// Evaluates a predicate on the section of a game. `options` are the game's options, which
-/// a check of an option (a path without a `.`) compares values with.
+/// a check of an option (a path without a `.`) compares values with. `locations` is how many
+/// locations the YAML has in the game, when validation counted them.
 pub fn evaluate_predicate(
     predicate: &Predicate,
     game_yaml: &Value,
     options: Option<&GameOptions>,
+    locations: Option<u32>,
 ) -> Result<bool> {
     match predicate {
+        Predicate::Locations { check } => match locations {
+            Some(count) => evaluate_count_check(i64::from(count), check),
+            None => Err(NoLocationCount.into()),
+        },
         Predicate::Check { path, check } => {
             let option = options
                 .filter(|_| !path.contains('.'))
@@ -498,10 +545,10 @@ pub fn evaluate_predicate(
         Predicate::And { predicates } => {
             let mut error = None;
             for p in predicates {
-                match evaluate_predicate(p, game_yaml, options) {
+                match evaluate_predicate(p, game_yaml, options, locations) {
                     Ok(false) => return Ok(false),
                     Ok(true) => {}
-                    Err(e) => error = error.or(Some(e)),
+                    Err(e) => error = keep_error(error, e),
                 }
             }
             error.map_or(Ok(true), Err)
@@ -509,15 +556,17 @@ pub fn evaluate_predicate(
         Predicate::Or { predicates } => {
             let mut error = None;
             for p in predicates {
-                match evaluate_predicate(p, game_yaml, options) {
+                match evaluate_predicate(p, game_yaml, options, locations) {
                     Ok(true) => return Ok(true),
                     Ok(false) => {}
-                    Err(e) => error = error.or(Some(e)),
+                    Err(e) => error = keep_error(error, e),
                 }
             }
             error.map_or(Ok(false), Err)
         }
-        Predicate::Not { predicate } => Ok(!evaluate_predicate(predicate, game_yaml, options)?),
+        Predicate::Not { predicate } => Ok(!evaluate_predicate(
+            predicate, game_yaml, options, locations,
+        )?),
         Predicate::Expression { expression } => {
             let condition = cached_expression(expression)?;
             crate::expr::evaluate(&condition, game_yaml, options)
@@ -527,7 +576,7 @@ pub fn evaluate_predicate(
             let mut unknown = 0;
             let mut error = None;
             for p in predicates {
-                match evaluate_predicate(p, game_yaml, options) {
+                match evaluate_predicate(p, game_yaml, options, locations) {
                     Ok(true) => {
                         matched += 1;
                         if matched >= *count {
@@ -537,7 +586,7 @@ pub fn evaluate_predicate(
                     Ok(false) => {}
                     Err(e) => {
                         unknown += 1;
-                        error = error.or(Some(e));
+                        error = keep_error(error, e);
                     }
                 }
             }
@@ -558,6 +607,19 @@ pub fn evaluate_rule(
     game_name: &str,
     options: Option<&GameOptions>,
 ) -> RuleResult {
+    evaluate_rule_with_locations(rule, yaml, game_name, options, None)
+}
+
+/// Evaluates a rule like [`evaluate_rule`], for a YAML that has `locations` in the game when
+/// validation counted them. A rule that a missing count keeps from being settled is skipped:
+/// the YAML can't be told about, and the filter isn't broken.
+pub fn evaluate_rule_with_locations(
+    rule: &Rule,
+    yaml: &Value,
+    game_name: &str,
+    options: Option<&GameOptions>,
+    locations: Option<u32>,
+) -> RuleResult {
     if let Some(ref game_filter) = rule.game
         && game_filter != game_name
     {
@@ -572,28 +634,35 @@ pub fn evaluate_rule(
     };
 
     let when = match &rule.when {
-        Some(when) => evaluate_predicate(when, game_yaml, options),
+        Some(when) => evaluate_predicate(when, game_yaml, options, locations),
         None => Ok(true),
     };
     if let Ok(false) = when {
         return rule.result(Outcome::Skipped, None);
     }
 
-    let then = evaluate_predicate(&rule.then, game_yaml, options);
+    let then = evaluate_predicate(&rule.then, game_yaml, options, locations);
     // A trigger that can't be evaluated only matters when the YAML would be flagged
     if let Err(e) = when {
         return match then {
             Ok(false) => rule.result(Outcome::Pass, None),
-            _ => rule.result(
+            _ if !is_no_location_count(&e) => rule.result(
                 Outcome::Error,
                 Some(format!("Error evaluating condition: {}", e)),
             ),
+            // Only the trigger's location count is missing
+            Err(then_error) if !is_no_location_count(&then_error) => rule.result(
+                Outcome::Error,
+                Some(format!("Error evaluating rule: {}", then_error)),
+            ),
+            _ => rule.result(Outcome::Skipped, None),
         };
     }
 
     match then {
         Ok(true) => rule.result(Outcome::Fail, None),
         Ok(false) => rule.result(Outcome::Pass, None),
+        Err(e) if is_no_location_count(&e) => rule.result(Outcome::Skipped, None),
         Err(e) => rule.result(
             Outcome::Error,
             Some(format!("Error evaluating rule: {}", e)),

@@ -876,6 +876,7 @@ async fn review_data(
                         &yaml.player_name,
                         &active,
                         options,
+                        yaml.location_counts.as_ref().map(|counts| &counts.0),
                         &room_yamls,
                     ),
                     content_sha256: sha256,

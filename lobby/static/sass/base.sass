@@ -1880,7 +1880,8 @@ td:hover span.review-flag[title]::after
   input[type=text], input[type=number]
     margin: 0
 
-  .rf-path
+  // As specific as the dialog's `width: 100%` for its inputs, which they come after
+  input.rf-path
     width: 14em
 
   .rf-expression
@@ -1888,10 +1889,10 @@ td:hover span.review-flag[title]::after
     min-width: 0
     font-family: monospace
 
-  .rf-value
+  input.rf-value
     width: 14em
 
-  .rf-small
+  input.rf-small
     width: 6em
 
 .rf-values

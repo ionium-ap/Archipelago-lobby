@@ -4,6 +4,8 @@
 //! code or as JSON files in `review-filters/builtins/`, and the others are defined by a room's
 //! reviewers. Filters are exported and imported as [`FilterExport`].
 
+use std::collections::BTreeMap;
+
 use saphyr::{LoadableYamlNode, YamlOwned as Value};
 use serde::{Deserialize, Serialize};
 
@@ -144,6 +146,8 @@ fn validate_conditions(predicate: &Predicate, conditions: &mut usize) -> Result<
         Predicate::Expression { expression } => expr::parse(expression)
             .map(|_| ())
             .map_err(|e| format!("Invalid expression: {e}")),
+        // `Rule::validate` checks that it compares numbers
+        Predicate::Locations { .. } => Ok(()),
     }
 }
 
@@ -344,7 +348,7 @@ pub fn prepare_yaml(content: &str, fallback_game: &str) -> PreparedYaml {
 }
 
 /// Evaluates filters on a YAML, after applying its triggers. See [`prepare_yaml`] and
-/// [`evaluate_prepared`], which this does both of.
+/// [`evaluate_prepared`], which this does both of, for a YAML whose locations weren't counted.
 pub fn evaluate_yaml(
     content: &str,
     fallback_game: &str,
@@ -358,18 +362,25 @@ pub fn evaluate_yaml(
         player_name,
         filters,
         options,
+        None,
         room_yamls,
     )
 }
 
+/// How many locations a YAML has in each game it can roll, by game name, as validation counted
+/// them: one roll of its options
+pub type LocationCounts = BTreeMap<String, u32>;
+
 /// Evaluates filters on a prepared YAML. `options` are those of the games known, which filters
-/// compare values with (see [`options`]). `room_yamls` are the players of the room, for the
-/// builtins that look at the whole room.
+/// compare values with (see [`options`]). `location_counts` are the YAML's, when validation
+/// counted them, which conditions on the location count compare with. `room_yamls` are the
+/// players of the room, for the builtins that look at the whole room.
 pub fn evaluate_prepared(
     prepared: PreparedYaml,
     player_name: &str,
     filters: &[ActiveFilter<'_>],
     options: &OptionDefinitions,
+    location_counts: Option<&LocationCounts>,
     room_yamls: &[RoomYaml],
 ) -> YamlEvaluation {
     let PreparedYaml { games, resolved } = prepared;
@@ -388,14 +399,24 @@ pub fn evaluate_prepared(
     let mut flags = Vec::new();
     for game in &games {
         let game_options = options.get(game).map(|options| options.as_ref());
+        let locations = location_counts.and_then(|counts| counts.get(game)).copied();
         for active in filters {
             let result = match active.filter {
-                FilterRef::Custom(filter) => {
-                    rules::evaluate_rule(&filter.rule, &resolved, game, game_options)
-                }
-                FilterRef::Builtin(rule) => {
-                    rule.evaluate(&resolved, game, game_options, player_name, room_yamls)
-                }
+                FilterRef::Custom(filter) => rules::evaluate_rule_with_locations(
+                    &filter.rule,
+                    &resolved,
+                    game,
+                    game_options,
+                    locations,
+                ),
+                FilterRef::Builtin(rule) => rule.evaluate(
+                    &resolved,
+                    game,
+                    game_options,
+                    locations,
+                    player_name,
+                    room_yamls,
+                ),
             };
             if !matches!(result.outcome, Outcome::Fail | Outcome::Error) {
                 continue;
@@ -616,7 +637,7 @@ B:
         // the page shows the fallback as its game
         let prepared = prepare_yaml("a: [", "Fallback");
         assert!(prepared.games().is_empty());
-        let eval = evaluate_prepared(prepared, "P1", &[], &OptionDefinitions::new(), &[]);
+        let eval = evaluate_prepared(prepared, "P1", &[], &OptionDefinitions::new(), None, &[]);
         assert_eq!(eval.games, vec!["Fallback"]);
         assert!(eval.parse_error.is_some());
     }
@@ -1066,5 +1087,151 @@ E:
         // Valid JSON, invalid filter
         let bad_regex = r#"[{"name": "x", "then": {"type": "check", "path": "a", "check": {"type": "regex", "pattern": "("}}, "severity": "info"}]"#;
         assert!(parse_import(bad_regex, usize::MAX).is_err());
+    }
+
+    fn locations_filter(then: &str, when: &str) -> Filter {
+        filter(&format!(
+            r#"{{"name": "Many locations", "when": {when}, "then": {then}, "severity": "warning"}}"#
+        ))
+    }
+
+    const MORE_THAN_800: &str =
+        r#"{"type": "locations", "check": {"type": "greater_than", "value": 800}}"#;
+
+    fn counts(entries: &[(&str, u32)]) -> LocationCounts {
+        entries
+            .iter()
+            .map(|(game, count)| (game.to_string(), *count))
+            .collect()
+    }
+
+    fn evaluate_counted(
+        yaml: &str,
+        filter: &Filter,
+        counts: Option<&LocationCounts>,
+    ) -> YamlEvaluation {
+        evaluate_prepared(
+            prepare_yaml(yaml, "A"),
+            "P1",
+            &[custom("1", filter)],
+            &OptionDefinitions::new(),
+            counts,
+            &[],
+        )
+    }
+
+    #[test]
+    fn test_location_count_is_compared_per_game() {
+        let filter = locations_filter(MORE_THAN_800, "null");
+        let yaml = "name: P1\ngame: [A, B]\nA: {}\nB: {}\n";
+
+        let eval = evaluate_counted(yaml, &filter, Some(&counts(&[("A", 900), ("B", 100)])));
+        let flagged: Vec<_> = eval.flags.iter().map(|f| f.game.as_deref()).collect();
+        assert_eq!(flagged, vec![Some("A")]);
+        assert_eq!(eval.flags[0].outcome, Outcome::Fail);
+
+        // Exactly 800 isn't more than 800
+        let eval = evaluate_counted(yaml, &filter, Some(&counts(&[("A", 800), ("B", 100)])));
+        assert!(eval.flags.is_empty());
+    }
+
+    #[test]
+    fn test_uncounted_yaml_is_left_alone_not_broken() {
+        let filter = locations_filter(MORE_THAN_800, "null");
+        let yaml = "name: P1\ngame: A\nA: {}\n";
+        // No counts at all, or none for the game
+        assert!(evaluate_counted(yaml, &filter, None).flags.is_empty());
+        assert!(
+            evaluate_counted(yaml, &filter, Some(&counts(&[("B", 900)])))
+                .flags
+                .is_empty()
+        );
+
+        // Under "not", still left alone rather than flagged
+        let not = locations_filter(
+            &format!(r#"{{"type": "not", "predicate": {MORE_THAN_800}}}"#),
+            "null",
+        );
+        assert!(evaluate_counted(yaml, &not, None).flags.is_empty());
+    }
+
+    #[test]
+    fn test_other_conditions_settle_a_missing_count() {
+        let yaml = "name: P1\ngame: A\nA:\n  death_link: true\n";
+        let death_link = r#"{"type": "check", "path": "death_link", "check": {"type": "truthy"}}"#;
+        let no_death_link =
+            r#"{"type": "check", "path": "death_link", "check": {"type": "not_truthy"}}"#;
+
+        // "Any of" with one that holds is flagged without the count
+        let any = locations_filter(
+            &format!(r#"{{"type": "or", "predicates": [{MORE_THAN_800}, {death_link}]}}"#),
+            "null",
+        );
+        let eval = evaluate_counted(yaml, &any, None);
+        assert_eq!(eval.flags.len(), 1);
+        assert_eq!(eval.flags[0].outcome, Outcome::Fail);
+
+        // "All of" with one that doesn't hold isn't
+        let all = locations_filter(
+            &format!(r#"{{"type": "and", "predicates": [{MORE_THAN_800}, {no_death_link}]}}"#),
+            "null",
+        );
+        assert!(evaluate_counted(yaml, &all, None).flags.is_empty());
+    }
+
+    #[test]
+    fn test_real_error_wins_over_missing_count() {
+        let yaml = "name: P1\ngame: A\nA:\n  goal: any\n";
+        let broken =
+            r#"{"type": "check", "path": "goal", "check": {"type": "regex", "pattern": "("}}"#;
+        let all = locations_filter(
+            &format!(r#"{{"type": "and", "predicates": [{MORE_THAN_800}, {broken}]}}"#),
+            "null",
+        );
+        let eval = evaluate_counted(yaml, &all, None);
+        assert_eq!(eval.flags.len(), 1);
+        assert_eq!(eval.flags[0].outcome, Outcome::Error);
+    }
+
+    #[test]
+    fn test_location_count_as_the_trigger() {
+        let death_link = r#"{"type": "check", "path": "death_link", "check": {"type": "truthy"}}"#;
+        let filter = locations_filter(death_link, MORE_THAN_800);
+        let yaml = "name: P1\ngame: A\nA:\n  death_link: true\n";
+
+        let eval = evaluate_counted(yaml, &filter, Some(&counts(&[("A", 900)])));
+        assert_eq!(eval.flags.len(), 1);
+        assert!(
+            evaluate_counted(yaml, &filter, Some(&counts(&[("A", 100)])))
+                .flags
+                .is_empty()
+        );
+        // Can't tell without the count, and it isn't the filter's fault
+        assert!(evaluate_counted(yaml, &filter, None).flags.is_empty());
+    }
+
+    #[test]
+    fn test_location_count_compares_numbers_only() {
+        let truthy = locations_filter(
+            r#"{"type": "locations", "check": {"type": "truthy"}}"#,
+            "null",
+        );
+        assert!(truthy.validate().is_err());
+        let range = locations_filter(
+            r#"{"type": "locations", "check": {"type": "range", "min": 100, "max": 500}}"#,
+            "null",
+        );
+        assert!(range.validate().is_ok());
+        let equals = locations_filter(
+            r#"{"type": "locations", "check": {"type": "equals", "value": "131"}}"#,
+            "null",
+        );
+        let yaml = "name: P1\ngame: A\nA: {}\n";
+        assert_eq!(
+            evaluate_counted(yaml, &equals, Some(&counts(&[("A", 131)])))
+                .flags
+                .len(),
+            1
+        );
     }
 }

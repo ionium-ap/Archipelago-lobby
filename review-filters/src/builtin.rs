@@ -14,12 +14,14 @@ pub trait BuiltinRule: Send + Sync {
     fn id(&self) -> &str;
     fn name(&self) -> &str;
     fn description(&self) -> &str;
-    /// `options` are those of the game, when they're known
+    /// `options` are those of the game, when they're known. `locations` is how many locations
+    /// the YAML has in the game, when validation counted them.
     fn evaluate(
         &self,
         yaml: &Value,
         game_name: &str,
         options: Option<&GameOptions>,
+        locations: Option<u32>,
         player_name: &str,
         room_yamls: &[RoomYaml],
     ) -> RuleResult;
@@ -79,10 +81,11 @@ impl BuiltinRule for FilterBuiltin {
         yaml: &Value,
         game_name: &str,
         options: Option<&GameOptions>,
+        locations: Option<u32>,
         _player_name: &str,
         _room_yamls: &[RoomYaml],
     ) -> RuleResult {
-        rules::evaluate_rule(&self.filter.rule, yaml, game_name, options)
+        rules::evaluate_rule_with_locations(&self.filter.rule, yaml, game_name, options, locations)
     }
 }
 
@@ -106,6 +109,7 @@ impl BuiltinRule for NoCrossPlando {
         yaml: &Value,
         game_name: &str,
         _options: Option<&GameOptions>,
+        _locations: Option<u32>,
         player_name: &str,
         room_yamls: &[RoomYaml],
     ) -> RuleResult {
@@ -230,7 +234,7 @@ mod tests {
                 player_name: "Player2".into(),
             },
         ];
-        let result = NoCrossPlando.evaluate(&yaml, "Test", None, "Player1", &room);
+        let result = NoCrossPlando.evaluate(&yaml, "Test", None, None, "Player1", &room);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -253,7 +257,7 @@ Test:
                 player_name: "Player2".into(),
             },
         ];
-        let result = NoCrossPlando.evaluate(&yaml, "Test", None, "Player1", &room);
+        let result = NoCrossPlando.evaluate(&yaml, "Test", None, None, "Player1", &room);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 
@@ -275,7 +279,7 @@ Test:
                 player_name: "Player2".into(),
             },
         ];
-        let result = NoCrossPlando.evaluate(&yaml, "Test", None, "Player1", &room);
+        let result = NoCrossPlando.evaluate(&yaml, "Test", None, None, "Player1", &room);
         assert_eq!(result.outcome, Outcome::Fail);
         assert!(result.detail.unwrap().contains("Player2"));
     }
@@ -298,7 +302,7 @@ Test:
                 player_name: "Player2".into(),
             },
         ];
-        let result = NoCrossPlando.evaluate(&yaml, "Test", None, "Player1", &room);
+        let result = NoCrossPlando.evaluate(&yaml, "Test", None, None, "Player1", &room);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 
@@ -320,7 +324,7 @@ Test:
                 player_name: "Player2".into(),
             },
         ];
-        let result = NoCrossPlando.evaluate(&yaml, "Test", None, "Player1", &room);
+        let result = NoCrossPlando.evaluate(&yaml, "Test", None, None, "Player1", &room);
         assert_eq!(result.outcome, Outcome::Pass);
     }
 }
