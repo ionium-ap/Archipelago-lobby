@@ -91,15 +91,17 @@
     </div>
 
     <div class="review-table-scroll">
-    <table class="styled review-filters">
+    <table class="styled review-filters" id="review-custom-filters">
         <caption>This room's filters</caption>
         <thead>
+            {# Clicking a header sorts by it on this page only, see `review.js`. The arrows set
+               the room's own order, which is the one without a sort. #}
             <tr>
-                <th class="shrink">On</th>
-                <th>Name</th>
-                <th>Game</th>
-                <th class="shrink">Severity</th>
-                <th>Last edited</th>
+                <th class="shrink" data-sort-key="on" tabindex="0">On</th>
+                <th data-sort-key="name" tabindex="0">Name</th>
+                <th data-sort-key="game" tabindex="0">Game</th>
+                <th class="shrink" data-sort-key="severity" tabindex="0">Severity</th>
+                <th data-sort-key="edited" tabindex="0">Last edited</th>
                 <th class="shrink"></th>
             </tr>
         </thead>

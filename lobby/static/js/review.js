@@ -398,43 +398,66 @@
         flags: (a, b) => a.rank - b.rank || a.flags.length - b.flags.length,
         review: (a, b) => REVIEW_ORDER[reviewState(a.yaml)] - REVIEW_ORDER[reviewState(b.yaml)],
     };
-    let sortKey = null;
-    let sortDir = "asc";
 
-    const resultHeaders = document.querySelectorAll(".review-results th[data-sort-key]");
-    // Ascending, then descending, then back to what's left to look at first
-    function sortByColumn(key) {
-        if (sortKey !== key) {
-            sortKey = key;
-            sortDir = "asc";
-        } else if (sortDir === "asc") {
-            sortDir = "desc";
-        } else {
-            sortKey = null;
-        }
-        for (const header of resultHeaders) {
-            header.querySelector(".sort-indicator")?.remove();
-            header.removeAttribute("aria-sort");
-            if (header.dataset.sortKey === sortKey) {
-                header.setAttribute("aria-sort", sortDir === "asc" ? "ascending" : "descending");
-                header.append(el("i", { class: `fa sort-indicator fa-sort-${sortDir === "asc" ? "up" : "down"}` }));
+    // Makes the headers of a table that have a sort key sort it. Clicking one sorts by it
+    // ascending, then descending, then back to the table's own order. Returns what it's sorted
+    // by, `key` being null for the table's own order, and calls `onchange` when that changes.
+    function sortableColumns(table, onchange) {
+        const sort = { key: null, dir: "asc", label: null };
+        const headers = table.querySelectorAll("th[data-sort-key]");
+
+        function sortBy(header) {
+            const key = header.dataset.sortKey;
+            if (sort.key !== key) {
+                sort.key = key;
+                sort.dir = "asc";
+                sort.label = header.textContent.trim();
+            } else if (sort.dir === "asc") {
+                sort.dir = "desc";
+            } else {
+                sort.key = null;
+                sort.label = null;
             }
+            for (const other of headers) {
+                other.querySelector(".sort-indicator")?.remove();
+                other.removeAttribute("aria-sort");
+                if (other.dataset.sortKey === sort.key) {
+                    other.setAttribute("aria-sort", sort.dir === "asc" ? "ascending" : "descending");
+                    other.append(el("i", { class: `fa sort-indicator fa-sort-${sort.dir === "asc" ? "up" : "down"}` }));
+                }
+            }
+            onchange();
         }
-        // Before the first load, the table says it's loading
+
+        for (const header of headers) {
+            header.addEventListener("click", () => sortBy(header));
+            header.addEventListener("keydown", (e) => {
+                // A held key repeats, which would cycle through the orders
+                if ((e.key === "Enter" || e.key === " ") && !e.repeat) {
+                    e.preventDefault();
+                    sortBy(header);
+                }
+            });
+        }
+        return sort;
+    }
+
+    // Compares by the column `sort` is by, in its direction, or not at all for the table's own
+    // order
+    function compareBy(sort, sorts, a, b) {
+        if (!sort.key) {
+            return 0;
+        }
+        const compared = sorts[sort.key](a, b);
+        return sort.dir === "asc" ? compared : -compared;
+    }
+
+    // Before the first load, the tables say they're loading
+    const resultSort = sortableColumns(document.querySelector(".review-results"), () => {
         if (loadedOnce) {
             renderResults();
         }
-    }
-    for (const header of resultHeaders) {
-        header.addEventListener("click", () => sortByColumn(header.dataset.sortKey));
-        header.addEventListener("keydown", (e) => {
-            // A held key repeats, which would cycle through the orders
-            if ((e.key === "Enter" || e.key === " ") && !e.repeat) {
-                e.preventDefault();
-                sortByColumn(header.dataset.sortKey);
-            }
-        });
-    }
+    });
 
     // Why games have no options, as the server says (`GamesWithoutOptions`), in the order they're
     // shown. Those a reload can fix stand out.
@@ -500,10 +523,7 @@
             rows.push({ yaml, flags, membership, rank: worstRank(flags, yaml, membership) });
         }
 
-        rows.sort((a, b) => {
-            const sorted = sortKey ? SORTS[sortKey](a, b) : 0;
-            return (sortDir === "asc" ? sorted : -sorted) || lookAtFirst(a, b);
-        });
+        rows.sort((a, b) => compareBy(resultSort, SORTS, a, b) || lookAtFirst(a, b));
 
         renderOptionsMissing();
         renderMembership();
@@ -769,7 +789,14 @@
             return;
         }
 
-        state.filters.forEach((entry, index) => {
+        // A column sort only changes what this page shows. The order the arrows change is the
+        // room's, so they're off while the table is sorted by a column.
+        const sorted = filterSort.key !== null;
+        const reorderHint = sorted ? `Sorted by ${filterSort.label}: clear the sort to reorder` : null;
+        const rows = state.filters.map((entry, index) => ({ entry, index }));
+        rows.sort((a, b) => compareBy(filterSort, FILTER_SORTS, a.entry, b.entry) || a.index - b.index);
+
+        rows.forEach(({ entry, index }) => {
             const filter = entry.filter;
             const nameCell = el("td", {},
                 el("strong", { text: filter.name ?? "(unnamed)" }),
@@ -782,11 +809,15 @@
 
             const actions = el("td", { class: "shrink review-actions" },
                 el("button", {
-                    title: "Move up", disabled: index === 0,
+                    title: reorderHint ?? "Move up",
+                    "aria-label": "Move up",
+                    disabled: sorted || index === 0,
                     onclick: () => move(entry.id, -1),
                 }, el("i", { class: "fa fa-arrow-up" })),
                 el("button", {
-                    title: "Move down", disabled: index === state.filters.length - 1,
+                    title: reorderHint ?? "Move down",
+                    "aria-label": "Move down",
+                    disabled: sorted || index === state.filters.length - 1,
                     onclick: () => move(entry.id, 1),
                 }, el("i", { class: "fa fa-arrow-down" })),
                 el("button", { text: "Edit", onclick: () => openEditor(entry) }),
@@ -826,6 +857,25 @@
             ));
         });
     }
+
+    // The columns the room's filters can be sorted by, in ascending order. Ties keep the room's
+    // order.
+    const FILTER_SORTS = {
+        // The ones in use first
+        on: (a, b) => b.enabled - a.enabled,
+        name: (a, b) => (a.filter.name ?? "").localeCompare(b.filter.name ?? "", undefined, { sensitivity: "base" }),
+        // "Every game" first
+        game: (a, b) => (a.filter.game ?? "").localeCompare(b.filter.game ?? "", undefined, { sensitivity: "base" }),
+        // Least severe first. A filter that can't be read may have none.
+        severity: (a, b) => (SEVERITY_RANK[a.filter.severity] ?? -1) - (SEVERITY_RANK[b.filter.severity] ?? -1),
+        // Oldest first. The times are ISO, which sort as text.
+        edited: (a, b) => a.last_edited_at.localeCompare(b.last_edited_at),
+    };
+    const filterSort = sortableColumns(document.getElementById("review-custom-filters"), () => {
+        if (loadedOnce) {
+            renderCustomFilters();
+        }
+    });
 
     // The order is worked out when the change runs, from the filters as they are after the
     // changes before it, not as they were when the button was clicked
