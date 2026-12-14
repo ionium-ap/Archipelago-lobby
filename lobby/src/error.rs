@@ -6,7 +6,7 @@ use rocket::request::{FromRequest, Outcome};
 use rocket::response::{self, Responder};
 use rocket::{Request, Response};
 
-use crate::session::Session;
+use crate::session::{is_api_token_request, Session};
 use crate::Context;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -103,6 +103,12 @@ impl<'r> FromRequest<'r> for &'r RedirectTo {
 
 impl Responder<'_, 'static> for Error {
     fn respond_to(self, request: &Request<'_>) -> response::Result<'static> {
+        if is_api_token_request(request) {
+            // A tool has no page of the lobby to show the message on, so it gets it here
+            tracing::warn!(error = %self.0, "Request from a tool failed");
+            return (Status::BadRequest, self.0.to_string()).respond_to(request);
+        }
+
         let ctx = request.rocket().state::<Context>().unwrap();
         let redirect = request.local_cache(|| {
             let lock = OnceLock::new();
@@ -120,6 +126,59 @@ impl Responder<'_, 'static> for Error {
         });
 
         response::Redirect::to(redirect.0.get().unwrap().to_owned()).respond_to(request)
+    }
+}
+
+/// A refused request from a tool logged in with a token: the status and a message, with the
+/// `WWW-Authenticate` header of RFC 6750 section 3 for a token that doesn't work or isn't enough
+pub struct BearerError {
+    status: Status,
+    error: Option<&'static str>,
+    message: &'static str,
+}
+
+impl BearerError {
+    pub fn invalid_token(message: &'static str) -> Self {
+        BearerError {
+            status: Status::Unauthorized,
+            error: Some("invalid_token"),
+            message,
+        }
+    }
+
+    pub fn insufficient_scope(message: &'static str) -> Self {
+        BearerError {
+            status: Status::Forbidden,
+            error: Some("insufficient_scope"),
+            message,
+        }
+    }
+
+    pub fn plain(status: Status, message: &'static str) -> Self {
+        BearerError {
+            status,
+            error: None,
+            message,
+        }
+    }
+}
+
+impl Responder<'_, 'static> for BearerError {
+    fn respond_to(self, _: &Request<'_>) -> response::Result<'static> {
+        let mut response = Response::build();
+        response
+            .status(self.status)
+            .sized_body(self.message.len(), Cursor::new(self.message));
+        if let Some(error) = self.error {
+            response.raw_header(
+                "WWW-Authenticate",
+                format!(
+                    "Bearer error=\"{error}\", error_description=\"{}\"",
+                    self.message
+                ),
+            );
+        }
+        response.ok()
     }
 }
 

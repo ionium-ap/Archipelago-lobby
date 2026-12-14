@@ -4,20 +4,24 @@ use crate::Context;
 use anyhow::anyhow;
 use base64::Engine;
 use redis::AsyncCommands;
-use rocket::http::{Cookie, CookieJar, SameSite, Status};
+use rocket::http::{Cookie, CookieJar, Method, SameSite, Status};
 use rocket::request::{FromRequest, Outcome};
 use rocket::time::ext::NumericalDuration;
 use rocket::time::OffsetDateTime;
 use rocket::Request;
 use uuid::Uuid;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct Session {
     pub is_admin: bool,
     pub is_logged_in: bool,
     pub user_id: Option<i64>,
     pub redirect_on_login: Option<String>,
     pub uuid: uuid::Uuid,
+    /// Logged in with a tool's token rather than the browser's cookie. Such a
+    /// session can only read, and is never saved as a cookie.
+    #[serde(skip)]
+    pub api_token: bool,
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
@@ -35,6 +39,7 @@ impl From<SessionRecovery> for Session {
             user_id: val.user_id,
             redirect_on_login: None,
             uuid: uuid::Uuid::new_v4(),
+            api_token: false,
         }
     }
 }
@@ -86,6 +91,7 @@ impl Session {
                     uuid: Uuid::new_v4(),
                     user_id: None,
                     redirect_on_login: Some("/".to_string()),
+                    api_token: false,
                 };
                 default_session.save(cookies).unwrap();
 
@@ -118,6 +124,7 @@ impl Session {
                         uuid: Uuid::new_v4(),
                         user_id: None,
                         redirect_on_login: None,
+                        api_token: false,
                     };
                 }
             }
@@ -132,6 +139,7 @@ impl Session {
                 uuid: Uuid::new_v4(),
                 user_id: None,
                 redirect_on_login: None,
+                api_token: false,
             };
         }
 
@@ -167,6 +175,7 @@ impl Session {
             uuid: Uuid::new_v4(),
             user_id: None,
             redirect_on_login: None,
+            api_token: false,
         };
         new_session.save(cookies).unwrap();
 
@@ -174,6 +183,10 @@ impl Session {
     }
 
     pub fn save(&self, cookies: &CookieJar) -> Result<()> {
+        if self.api_token {
+            // A token must never turn into a browser session, which can do more than read
+            return Ok(());
+        }
         let serialized = serde_json::to_string(&self).unwrap();
 
         let cookie = Cookie::build(("session", serialized))
@@ -232,12 +245,83 @@ impl Session {
     }
 }
 
+/// The token a tool sent, as `Authorization: Bearer <token>` (RFC 6750 section 2.1, where the
+/// scheme's case doesn't matter)
+pub fn api_token_of<'r>(request: &'r Request<'_>) -> Option<&'r str> {
+    let (scheme, token) = request
+        .headers()
+        .get_one("Authorization")?
+        .split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(token.trim())
+}
+
+/// Whether the request comes from a tool logged in with a token. Such requests get
+/// plain errors with a status, rather than a redirect and a message for the browser to show.
+pub fn is_api_token_request(request: &Request<'_>) -> bool {
+    api_token_of(request).is_some()
+}
+
+impl Session {
+    /// The request's session: from its token if a tool sent one, otherwise from
+    /// its cookie. The token is only looked up once per request.
+    pub async fn from_request_async(request: &Request<'_>) -> Session {
+        let Some(token) = api_token_of(request) else {
+            return Session::from_request_sync(request);
+        };
+
+        request
+            .local_cache_async(async { Session::from_api_token(token, request).await })
+            .await
+            .clone()
+    }
+
+    async fn from_api_token(token: &str, request: &Request<'_>) -> Session {
+        let ctx = request.rocket().state::<Context>().unwrap();
+        let user_id = match ctx.db_pool.get().await {
+            Ok(mut conn) => crate::db::use_api_token(token, &mut conn).await,
+            Err(e) => Err(e.into()),
+        };
+        let user_id = user_id.unwrap_or_else(|e| {
+            tracing::warn!(error = %e.0, "Couldn't check an API token");
+            None
+        });
+
+        let config = request.rocket().state::<DiscordConfig>().unwrap();
+        let user_id = user_id.filter(|&id| !is_banned(id, config));
+        Session {
+            is_admin: is_admin(user_id, request),
+            is_logged_in: user_id.is_some(),
+            user_id,
+            redirect_on_login: None,
+            uuid: Uuid::new_v4(),
+            api_token: true,
+        }
+    }
+
+    /// A token from a tool can only read
+    fn allows(&self, request: &Request<'_>) -> bool {
+        !self.api_token || matches!(request.method(), Method::Get | Method::Head)
+    }
+}
+
+fn read_only_token_error<T>() -> Outcome<T, crate::error::Error> {
+    Outcome::Error((
+        Status::Forbidden,
+        anyhow!("A tool's login can only read").into(),
+    ))
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for Session {
     type Error = crate::error::Error;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let new_session = Session::from_request_sync(request);
+        let new_session = Session::from_request_async(request).await;
+        if !new_session.allows(request) {
+            return read_only_token_error();
+        }
         Outcome::Success(new_session)
     }
 }
@@ -258,7 +342,10 @@ impl<'r> FromRequest<'r> for LoggedInSession {
     type Error = crate::error::Error;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let new_session = Session::from_request_sync(request);
+        let new_session = Session::from_request_async(request).await;
+        if !new_session.allows(request) {
+            return read_only_token_error();
+        }
 
         if new_session.is_admin {
             return Outcome::Success(LoggedInSession(new_session));
@@ -277,11 +364,17 @@ impl<'r> FromRequest<'r> for AdminSession {
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         let session = Session::from_request(request).await;
-        let Outcome::Success(session) = session else {
-            return Outcome::Error((
-                Status::Unauthorized,
-                crate::error::Error(anyhow!("You need to be admin")),
-            ));
+        let session = match session {
+            Outcome::Success(session) => session,
+            Outcome::Error((Status::Forbidden, e)) => {
+                return Outcome::Error((Status::Forbidden, e))
+            }
+            _ => {
+                return Outcome::Error((
+                    Status::Unauthorized,
+                    crate::error::Error(anyhow!("You need to be admin")),
+                ))
+            }
         };
 
         if session.is_admin {
