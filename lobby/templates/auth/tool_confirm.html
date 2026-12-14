@@ -1,0 +1,30 @@
+{% extends "index/_base.html" %}
+
+{% block main %}
+<section class="help-section">
+    <h2><i class="fa fa-key"></i> Tool login</h2>
+    <p>
+        <strong>{{ request.label }}</strong> is asking to use the lobby as
+        <strong>{{ username }}</strong>.
+    </p>
+    <p>
+        It will be able to see what you can see on the lobby, such as rooms and their YAMLs, but
+        not change anything. It stays logged in until it hasn't been used for {{+ unused_days +}}
+        days, or until you revoke it on <a href="/auth/tokens">your tool logins</a>.
+    </p>
+    <p>
+        Only continue if you just started the login from the tool yourself.
+    </p>
+    <form method="POST" action="/auth/tool/authorize">
+        <input type="hidden" name="response_type" value="code">
+        <input type="hidden" name="client_id" value="{{ request.client_id }}">
+        <input type="hidden" name="redirect_uri" value="{{ request.redirect_uri }}">
+        <input type="hidden" name="state" value="{{ request.state }}">
+        <input type="hidden" name="code_challenge" value="{{ request.code_challenge }}">
+        <input type="hidden" name="code_challenge_method" value="S256">
+        <input type="hidden" name="label" value="{{ request.label }}">
+        <button type="submit" name="decision" value="allow" class="validation-button"><i class="fa fa-check"></i> Log the tool in</button>
+        <button type="submit" name="decision" value="deny" class="cancel-button">Cancel</button>
+    </form>
+</section>
+{% endblock %}

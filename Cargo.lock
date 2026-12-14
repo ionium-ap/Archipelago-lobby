@@ -219,6 +219,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "tokio",
  "tracing",

@@ -396,6 +396,7 @@ pub async fn main() -> crate::error::Result<()> {
         .mount("/", views::apworlds::routes())
         .mount("/", views::options_gen::routes())
         .mount("/auth/", views::auth::routes())
+        .mount("/auth/tool/", views::tool_login::routes())
         .mount("/api/", views::api::routes())
         .mount(
             "/metrics",
