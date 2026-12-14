@@ -2,13 +2,15 @@ use std::str::FromStr;
 
 use crate::config::DiscordConfig;
 use crate::error::Result;
-use crate::session::{is_banned, Session};
-use crate::{Context, Discord};
+use crate::session::{is_banned, LoggedInSession, Session};
+use crate::{Context, Discord, LobbyConfig, TplContext};
+use askama::Template;
+use askama_web::WebTemplate;
 use http::HeaderValue;
 use reqwest::Url;
 use rocket::http::CookieJar;
 use rocket::response::Redirect;
-use rocket::{get, State};
+use rocket::{get, post, State};
 use rocket_oauth2::{OAuth2, TokenResponse};
 use tracing::Instrument;
 
@@ -139,6 +141,80 @@ fn logout(cookies: &CookieJar) -> Result<Redirect> {
     Ok(Redirect::to("/"))
 }
 
+/// The tools the user has logged in, see `views::tool_login`
+#[derive(Template, WebTemplate)]
+#[template(path = "auth/tokens.html")]
+struct ToolLoginsTpl<'a> {
+    base: TplContext<'a>,
+    tokens: Vec<crate::db::ApiToken>,
+    unused_days: i32,
+}
+
+#[get("/tokens")]
+#[tracing::instrument(skip_all)]
+async fn tool_logins<'a>(
+    session: LoggedInSession,
+    ctx: &'a State<Context>,
+    lobby_config: &State<LobbyConfig>,
+) -> Result<ToolLoginsTpl<'a>> {
+    let Some(user_id) = session.0.user_id else {
+        Err(anyhow::anyhow!(
+            "Only a user logged in through Discord has tool logins"
+        ))?
+    };
+
+    let mut conn = ctx.db_pool.get().await?;
+    let tokens = crate::db::list_api_tokens(user_id, &mut conn).await?;
+
+    Ok(ToolLoginsTpl {
+        base: TplContext::from_session(
+            "tool-logins",
+            session.0,
+            ctx,
+            lobby_config,
+            Some("Tool logins".to_string()),
+        )
+        .await,
+        tokens,
+        unused_days: crate::db::API_TOKEN_UNUSED_DAYS,
+    })
+}
+
+#[post("/tokens/<token_id>/revoke")]
+#[tracing::instrument(skip(session, ctx))]
+async fn revoke_tool_login(
+    token_id: uuid::Uuid,
+    session: LoggedInSession,
+    ctx: &State<Context>,
+) -> Result<Redirect> {
+    let Some(user_id) = session.0.user_id else {
+        Err(anyhow::anyhow!(
+            "Only a user logged in through Discord has tool logins"
+        ))?
+    };
+
+    let mut conn = ctx.db_pool.get().await?;
+    if crate::db::revoke_api_token(user_id, token_id, &mut conn).await? {
+        session
+            .0
+            .push_warning("The tool was logged out", ctx)
+            .await?;
+    } else {
+        session
+            .0
+            .push_error("That tool was already logged out", ctx)
+            .await?;
+    }
+
+    Ok(Redirect::to("/auth/tokens"))
+}
+
 pub fn routes() -> Vec<rocket::Route> {
-    rocket::routes![logout, login_discord, login_discord_callback]
+    rocket::routes![
+        logout,
+        login_discord,
+        login_discord_callback,
+        tool_logins,
+        revoke_tool_login
+    ]
 }
