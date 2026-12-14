@@ -138,7 +138,8 @@ impl Session {
         let cookies = request.cookies();
         if let Some(session_str) = cookies.get_private("session") {
             let session = serde_json::from_str::<Session>(session_str.value());
-            if let Ok(session) = session {
+            if let Ok(mut session) = session {
+                session.is_admin = is_admin(session.user_id, request);
                 tracing::event!(
                     tracing::Level::INFO,
                     message = "Session already established",
@@ -148,7 +149,8 @@ impl Session {
             }
             let session_recovery = serde_json::from_str::<SessionRecovery>(session_str.value());
             if let Ok(session_recovery) = session_recovery {
-                let session: Session = session_recovery.into();
+                let mut session: Session = session_recovery.into();
+                session.is_admin = is_admin(session.user_id, request);
                 tracing::event!(
                     tracing::Level::INFO,
                     message = "Session recovered",
@@ -238,6 +240,13 @@ impl<'r> FromRequest<'r> for Session {
         let new_session = Session::from_request_sync(request);
         Outcome::Success(new_session)
     }
+}
+
+/// Whether a user is an admin, from the config as it is now rather than as it was when they
+/// logged in: removing someone from `admins` takes effect on their next request.
+fn is_admin(user_id: Option<i64>, request: &Request) -> bool {
+    let config = request.rocket().state::<DiscordConfig>().unwrap();
+    user_id.is_some_and(|id| config.admins.contains(&id))
 }
 
 pub fn is_banned(user_id: i64, config: &DiscordConfig) -> bool {
