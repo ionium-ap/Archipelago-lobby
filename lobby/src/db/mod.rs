@@ -6,6 +6,7 @@ use diesel::pg::Pg;
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
+mod api_token;
 mod gen;
 mod guild_check;
 mod json;
@@ -18,6 +19,7 @@ pub mod types;
 mod user;
 mod yaml;
 
+pub use api_token::*;
 pub use gen::*;
 pub use guild_check::*;
 pub use json::Json;

@@ -14,6 +14,20 @@ diesel::table! {
     use diesel::sql_types::*;
     use crate::db::types::sql::*;
 
+    api_tokens (id) {
+        id -> Uuid,
+        user_id -> Int8,
+        token_hash -> Bytea,
+        label -> Text,
+        created_at -> Timestamp,
+        last_used_at -> Timestamp,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use crate::db::types::sql::*;
+
     discord_users (id) {
         id -> Int8,
         username -> Varchar,
@@ -197,6 +211,7 @@ diesel::table! {
     }
 }
 
+diesel::joinable!(api_tokens -> discord_users (user_id));
 diesel::joinable!(generations -> rooms (room_id));
 diesel::joinable!(room_info -> rooms (room_id));
 diesel::joinable!(room_review_filters -> rooms (room_id));
@@ -213,6 +228,7 @@ diesel::joinable!(yamls -> discord_users (owner_id));
 diesel::joinable!(yamls -> rooms (room_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
+    api_tokens,
     discord_users,
     generations,
     room_info,

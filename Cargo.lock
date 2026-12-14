@@ -189,6 +189,7 @@ dependencies = [
  "diesel_migrations",
  "dotenvy",
  "flate2",
+ "getrandom 0.3.4",
  "git2",
  "grass",
  "http",
