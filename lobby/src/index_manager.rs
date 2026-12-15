@@ -483,8 +483,11 @@ impl IndexManager {
 
             let file_path = index.get_world_local_path(apworlds_path, world_name, version);
             writer.start_file(format!("{prefix}/{world_name}.apworld"), options)?;
+            // The index says the lobby has this file, so it missing is the lobby's failure, not
+            // something the client asked for that isn't there. Kept as a message rather than
+            // the io error, which would be answered as a 404 with the path in it.
             File::open(&file_path)
-                .with_context(|| format!("Can't open {file_path:?}"))?
+                .map_err(|e| anyhow!("Can't open {file_path:?}: {e}"))?
                 .read_to_end(&mut buffer)?;
             writer.write_all(&buffer)?;
             buffer.clear();
