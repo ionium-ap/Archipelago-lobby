@@ -725,19 +725,21 @@ pub(crate) async fn get_options_def(
         .await?
     else {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job timed out");
-        Err(anyhow!(
-            "The option definitions could not get fetched, try again in a bit"
+        Err(for_client(
+            "The option definitions could not get fetched, try again in a bit",
         ))?
     };
     if matches!(status, JobStatus::InternalError) {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job returned internal error");
-        Err(anyhow!(
-            "There was an unexpected error while generating option definitions, try again."
+        Err(for_client(
+            "There was an unexpected error while generating option definitions, try again.",
         ))?
     }
     if matches!(status, JobStatus::Failure) {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job failed");
-        Err(anyhow!("Generating option definitions failed, try again."))?
+        Err(for_client(
+            "Generating option definitions failed, try again.",
+        ))?
     }
 
     // The queue callback stored them before the job got reported as resolved. That callback may

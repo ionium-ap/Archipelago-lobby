@@ -398,7 +398,10 @@ pub(crate) async fn retry_yaml(
         || session.user_id() == yaml.owner_id;
 
     if !is_allowed {
-        Err(anyhow!("You're not allowed to retry this validation job"))?
+        return Err(ApiError {
+            error: anyhow!("You're not allowed to retry this validation job"),
+            status: Status::Forbidden,
+        });
     }
 
     let mut conn = ctx.db_pool.get().await?;
