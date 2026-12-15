@@ -30,12 +30,21 @@ where
     }
 }
 
+impl ApiError {
+    /// An error that reached the client through `?`, without a status from the route: a 404
+    /// for something that isn't there, so the client doesn't retry it, and a 500 otherwise
+    fn without_status(error: anyhow::Error) -> Self {
+        let status = match cause_of(&error) {
+            Cause::NotFound => Status::NotFound,
+            Cause::Request | Cause::Internal => Status::InternalServerError,
+        };
+        Self { error, status }
+    }
+}
+
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
-        Self {
-            error: error.0,
-            status: Status::InternalServerError,
-        }
+        Self::without_status(error.0)
     }
 }
 
@@ -44,10 +53,7 @@ where
     E: Into<anyhow::Error>,
 {
     fn from(error: E) -> Self {
-        Self {
-            error: error.into(),
-            status: Status::InternalServerError,
-        }
+        Self::without_status(error.into())
     }
 }
 
@@ -362,6 +368,34 @@ mod tests {
 
     fn api_message(result: ApiResult<()>) -> String {
         result.unwrap_err().message()
+    }
+
+    fn api_status(result: ApiResult<()>) -> Status {
+        result.unwrap_err().status
+    }
+
+    #[test]
+    fn an_api_error_through_question_mark_gets_its_status_from_its_cause() {
+        let missing_file: ApiResult<()> =
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        assert_eq!(api_status(missing_file), Status::NotFound);
+
+        let missing: Result<()> = Err(diesel::result::Error::NotFound.into());
+        let missing: ApiResult<()> = missing.map_err(ApiError::from);
+        assert_eq!(api_status(missing), Status::NotFound);
+
+        let database: ApiResult<()> = Err(diesel::result::Error::BrokenTransactionManager.into());
+        assert_eq!(api_status(database), Status::InternalServerError);
+
+        let refused: ApiResult<()> = Err(for_client("There's no output for this room").into());
+        assert_eq!(api_status(refused), Status::InternalServerError);
+
+        // A status the route chose wins over the cause
+        let missing: Result<()> = Err(diesel::result::Error::NotFound.into());
+        assert_eq!(
+            api_status(missing.status(Status::BadRequest)),
+            Status::BadRequest
+        );
     }
 
     #[test]
