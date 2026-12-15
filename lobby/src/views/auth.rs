@@ -22,11 +22,9 @@ fn login_discord(
     redirect: Option<String>,
     cookies: &CookieJar,
 ) -> Result<Redirect> {
-    if let Some(redirect) = redirect {
-        if is_lobby_path(&redirect) {
-            session.redirect_on_login = Some(redirect);
-        }
-    }
+    // Each login sets where it goes back to, so that one a user gave up on, such as a tool's,
+    // isn't where a later one ends up
+    session.redirect_on_login = redirect.filter(|r| is_lobby_path(r));
 
     session.save(cookies)?;
 
@@ -78,6 +76,8 @@ async fn login_discord_callback(
     session.user_id = Some(user_id);
     session.is_admin = config.admins.contains(&discord_id);
     session.is_logged_in = true;
+    // Used once, here: kept in the cookie, it would be where the next login ends up too
+    let redirect_on_login = session.redirect_on_login.take();
     session.save(cookies).unwrap();
 
     // Don't redirect loop a banned user to a privileged page
@@ -87,7 +87,7 @@ async fn login_discord_callback(
     }
 
     // Checked again here, for a session saved before the check was what it is now
-    if let Some(redirect) = session.redirect_on_login.filter(|r| is_lobby_path(r)) {
+    if let Some(redirect) = redirect_on_login.filter(|r| is_lobby_path(r)) {
         return Ok(Redirect::to(redirect));
     }
 
