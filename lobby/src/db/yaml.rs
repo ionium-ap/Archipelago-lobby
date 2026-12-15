@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::anyhow;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use diesel::prelude::*;
 use diesel::{Insertable, Queryable, Selectable};
@@ -11,7 +10,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{BundleId, Json, Room, RoomId, YamlId};
-use crate::error::{Error, Result};
+use crate::error::{for_client, Error, Result, WithContext};
 use crate::extractor::YamlFeatures;
 use crate::schema::{discord_users, rooms, yamls};
 
@@ -99,19 +98,25 @@ pub struct YamlBundle {
     yamls: Vec<Yaml>,
 }
 
+/// A room that isn't there is the database's `NotFound`, which a tool is told as a 404. Any
+/// other failure of the database stays one, rather than being taken for a missing room.
+async fn ensure_room_exists(room_id: RoomId, conn: &mut AsyncPgConnection) -> Result<()> {
+    rooms::table
+        .find(&room_id)
+        .select(Room::as_select())
+        .first::<Room>(conn)
+        .await
+        .map_err(Error::from)
+        .context("Couldn't get room")?;
+    Ok(())
+}
+
 #[tracing::instrument(skip(conn))]
 pub async fn get_yamls_for_room_with_author_names(
     room_id: RoomId,
     conn: &mut AsyncPgConnection,
 ) -> Result<Vec<(YamlWithoutContent, String)>> {
-    let room = rooms::table
-        .find(&room_id)
-        .select(Room::as_select())
-        .first::<Room>(conn)
-        .await;
-    let Ok(_room) = room else {
-        Err(anyhow::anyhow!("Couldn't get room"))?
-    };
+    ensure_room_exists(room_id, conn).await?;
 
     Ok(yamls::table
         .filter(yamls::room_id.eq(&room_id))
@@ -127,14 +132,7 @@ pub async fn get_yamls_for_room(
     room_id: RoomId,
     conn: &mut AsyncPgConnection,
 ) -> Result<Vec<Yaml>> {
-    let room = rooms::table
-        .find(&room_id)
-        .select(Room::as_select())
-        .first::<Room>(conn)
-        .await;
-    let Ok(_room) = room else {
-        Err(anyhow::anyhow!("Couldn't get room"))?
-    };
+    ensure_room_exists(room_id, conn).await?;
 
     Ok(yamls::table
         .filter(yamls::room_id.eq(&room_id))
@@ -255,7 +253,7 @@ pub async fn get_bundle_by_id(
         .await?;
 
     if yamls_in_bundle.is_empty() {
-        return Err(anyhow!("This YAML bundle does not exist").into());
+        return Err(for_client("This YAML bundle does not exist").into());
     }
 
     Ok(YamlBundle {

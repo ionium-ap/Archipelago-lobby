@@ -1,6 +1,6 @@
 use crate::base_switch::{switch_report, SwitchReport};
 use crate::db::{self, ApVersion, Room, RoomId, RoomTemplateId, YamlValidationStatus};
-use crate::error::{Error, RedirectTo, Result, WithContext};
+use crate::error::{for_client, Error, RedirectTo, Result, WithContext};
 use crate::index_manager::IndexManager;
 use crate::jobs::YamlValidationQueue;
 use crate::session::{ChangesData, LoggedInSession};
@@ -62,7 +62,7 @@ pub async fn create_room<'a>(
     redirect_to: &RedirectTo,
 ) -> Result<EditRoom<'a>> {
     if lobby_config.admin_rooms_only && !session.is_admin() {
-        return Err(anyhow::anyhow!("Room creation is restricted to admins only").into());
+        return Err(for_client("Room creation is restricted to admins only").into());
     }
     // Without a template or a version the form always works
     redirect_to.set("/create-room");
@@ -189,7 +189,7 @@ pub async fn edit_room<'a>(
     let is_my_room = session.0.is_admin || session.0.user_id == Some(room.settings.author_id);
 
     if !is_my_room {
-        return Err(anyhow::anyhow!("You're not allowed to edit this room").into());
+        return Err(for_client("You're not allowed to edit this room").into());
     }
 
     let index = index_manager.index_for(&room.ap_version).await?;

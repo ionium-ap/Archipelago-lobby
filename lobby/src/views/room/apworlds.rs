@@ -6,7 +6,7 @@ use rocket::State;
 use semver::Version;
 
 use crate::db::{self, Room, RoomId};
-use crate::error::{RedirectTo, Result};
+use crate::error::{for_client, RedirectTo, Result};
 use crate::index_manager::IndexManager;
 use crate::session::LoggedInSession;
 use crate::session::Session;
@@ -47,10 +47,10 @@ pub async fn room_worlds<'a>(
     let index = index_manager.index_for(&room.ap_version).await?.clone();
     let (apworlds, resolve_errors) = room.settings.manifest.resolve_with(&index);
     if !resolve_errors.is_empty() {
-        Err(anyhow::anyhow!(
+        Err(for_client(format!(
             "Error while resolving apworlds for this room: {}",
             resolve_errors.iter().join("\n")
-        ))?
+        )))?
     }
 
     let mut apworlds = Vec::from_iter(apworlds);

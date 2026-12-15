@@ -104,16 +104,39 @@ impl<'r> FromRequest<'r> for &'r RedirectTo {
 /// What a client is told when the lobby itself failed. The details are only logged.
 const INTERNAL_ERROR_MESSAGE: &str = "The lobby ran into a problem: try again later";
 
+/// A message for whoever sent the request, such as why it was refused. A tool is only shown
+/// these: anything else that fails on a route it can reach is answered as a failure of the
+/// lobby, and only logged. Build one with [`for_client`].
+///
+/// A browser is shown every message whatever its type, and a tool can only send GET requests,
+/// so only the messages of the GET routes need this. A message the API sends with a status
+/// below 500 is shown without it too.
+#[derive(Debug)]
+pub struct ForClient(String);
+
+impl std::fmt::Display for ForClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ForClient {}
+
+/// An error with a message for whoever sent the request, see [`ForClient`]
+pub fn for_client(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ForClient(message.into()))
+}
+
 /// Where an error comes from, told by the types in its chain of causes
 #[derive(Debug, PartialEq)]
 enum Cause {
-    /// One of the lobby's own messages, from `anyhow!` or `bail!`, meant for whoever sent the
-    /// request
+    /// A message for whoever sent the request, see [`ForClient`]
     Request,
-    /// A record the database doesn't have
+    /// A record the database doesn't have, or a file that isn't there
     NotFound,
-    /// A failure of what the lobby runs on, such as the database. The client should try again
-    /// later rather than change its request, and isn't shown the details.
+    /// Anything else: a failure of the lobby or of what it runs on, such as the database. The
+    /// client should try again later rather than change its request, and isn't shown the
+    /// details.
     Internal,
 }
 
@@ -125,18 +148,17 @@ fn cause_of(error: &anyhow::Error) -> Cause {
             }
             return Cause::Internal;
         }
-        if cause.is::<diesel_async::pooled_connection::deadpool::PoolError>()
-            || cause.is::<deadpool_redis::PoolError>()
-            || cause.is::<redis::RedisError>()
-            || cause.is::<std::io::Error>()
-            || cause.is::<reqwest::Error>()
-            || cause.is::<git2::Error>()
-            || cause.is::<tokio::task::JoinError>()
-        {
+        if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Cause::NotFound;
+            }
             return Cause::Internal;
         }
+        if cause.is::<ForClient>() {
+            return Cause::Request;
+        }
     }
-    Cause::Request
+    Cause::Internal
 }
 
 impl Error {
@@ -237,9 +259,10 @@ impl Responder<'_, 'static> for BearerError {
 }
 
 impl ApiError {
-    /// The message sent with this error. A route that sets a status means its message for the
-    /// client, but a failure of the lobby that only fell through to a 5xx keeps its details to
-    /// the log.
+    /// The message sent with this error. A status below 500 is the route refusing the request,
+    /// and its message is for the client. A 5xx, whether the route set it or `?` did, only
+    /// shows a message marked [`ForClient`] or about something that isn't there: any other
+    /// failure keeps its details to the log.
     fn message(&self) -> String {
         if self.status.code >= 500 && cause_of(&self.error) == Cause::Internal {
             tracing::error!(error = ?self.error, status = self.status.code, "Request failed");
@@ -270,13 +293,13 @@ mod tests {
 
     #[test]
     fn the_lobbys_own_refusals_are_the_requests_fault() {
-        let refused: Result<()> = Err(anyhow!("The room is closed").into());
+        let refused: Result<()> = Err(for_client("The room is closed").into());
         assert_eq!(
             for_tool(refused),
             (Status::BadRequest, "The room is closed".into())
         );
 
-        let with_context: Result<()> = Err(anyhow!("Invalid YAML").into());
+        let with_context: Result<()> = Err(for_client("Invalid YAML").into());
         assert_eq!(
             for_tool(with_context.context("Couldn't upload")),
             (Status::BadRequest, "Couldn't upload".into())
@@ -293,6 +316,23 @@ mod tests {
             for_tool(missing.context("Couldn't find the room")),
             (Status::NotFound, "Couldn't find the room".into())
         );
+
+        let missing_file: Result<()> =
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        assert_eq!(for_tool(missing_file).0, Status::NotFound);
+    }
+
+    #[test]
+    fn an_unmarked_error_is_a_500_without_its_details() {
+        let internal = (Status::InternalServerError, INTERNAL_ERROR_MESSAGE.into());
+
+        // One of the lobby's messages meant for the log, not the client
+        let message: Result<()> = Err(anyhow!("No randomness available: oops").into());
+        assert_eq!(for_tool(message), internal);
+
+        // An error type the lobby knows nothing about
+        let json: Result<()> = Err(serde_json::from_str::<u32>("nope").unwrap_err().into());
+        assert_eq!(for_tool(json.context("Couldn't read the room")), internal);
     }
 
     #[test]
@@ -331,6 +371,14 @@ mod tests {
             api_message(queue.status(Status::ServiceUnavailable)),
             INTERNAL_ERROR_MESSAGE
         );
+
+        // An error type the lobby knows nothing about
+        let json: ApiResult<()> = Err(serde_json::from_str::<u32>("nope").unwrap_err().into());
+        assert_eq!(api_message(json), INTERNAL_ERROR_MESSAGE);
+
+        // A message not marked for the client
+        let message: ApiResult<()> = Err(anyhow!("Options not found in cache").into());
+        assert_eq!(api_message(message), INTERNAL_ERROR_MESSAGE);
     }
 
     #[test]
@@ -346,8 +394,15 @@ mod tests {
             "Couldn't find the room"
         );
 
-        // A 500 with one of the lobby's own messages
-        let refused: ApiResult<()> = Err(anyhow!("The generation has no output").into());
+        // A message not marked for the client, under a status below 500
+        let refused: Result<()> = Err(anyhow!("Invalid request: expected a map").into());
+        assert_eq!(
+            api_message(refused.status(Status::BadRequest)),
+            "Invalid request: expected a map"
+        );
+
+        // A 500 with a message marked for the client
+        let refused: ApiResult<()> = Err(for_client("The generation has no output").into());
         assert_eq!(api_message(refused), "The generation has no output");
     }
 }

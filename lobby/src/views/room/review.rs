@@ -30,7 +30,7 @@ use review_filters::{
 use semver::Version;
 
 use crate::db::{self, ReviewEditor, ReviewFilter, ReviewStatus, Room, RoomId, YamlId};
-use crate::error::{ApiError, ApiResult, RedirectTo, Result, WithContext, WithStatus};
+use crate::error::{for_client, ApiError, ApiResult, RedirectTo, Result, WithContext, WithStatus};
 use crate::index_manager::IndexManager;
 use crate::jobs::OptionsGenQueue;
 use crate::session::Session;
@@ -72,10 +72,10 @@ async fn review_page<'a>(
     let room = db::get_room(room_id, &mut conn).await?;
 
     if !session.is_logged_in && !session.is_admin {
-        return Err(anyhow!("Log in to review this room's YAMLs").into());
+        return Err(for_client("Log in to review this room's YAMLs").into());
     }
     if !room.can_review(session.is_admin, session.user_id) {
-        return Err(anyhow!("You aren't a reviewer of this room").into());
+        return Err(for_client("You aren't a reviewer of this room").into());
     }
 
     let is_my_room = session.is_admin || session.user_id == Some(room.settings.author_id);

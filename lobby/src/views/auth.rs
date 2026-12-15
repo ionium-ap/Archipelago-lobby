@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use crate::config::DiscordConfig;
-use crate::error::Result;
+use crate::error::{for_client, Result};
 use crate::session::{is_banned, LoggedInSession, Session};
 use crate::{Context, Discord, LobbyConfig, TplContext};
 use askama::Template;
@@ -158,8 +158,8 @@ async fn tool_logins<'a>(
     lobby_config: &State<LobbyConfig>,
 ) -> Result<ToolLoginsTpl<'a>> {
     let Some(user_id) = session.0.user_id else {
-        Err(anyhow::anyhow!(
-            "Only a user logged in through Discord has tool logins"
+        Err(for_client(
+            "Only a user logged in through Discord has tool logins",
         ))?
     };
 

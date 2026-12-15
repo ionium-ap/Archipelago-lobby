@@ -1,7 +1,7 @@
 use super::utils::{base_options, BaseOption};
 use crate::{
     db::get_username,
-    error::{ApiError, ApiResult, RedirectTo, Result, WithStatus},
+    error::{for_client, ApiError, ApiResult, RedirectTo, Result, WithStatus},
     index_manager::IndexManager,
     jobs::OptionsDef,
     session::Session,
@@ -623,10 +623,12 @@ pub(crate) async fn requested_base(
     let Some(base) = base else {
         return Ok(index_manager.default_base().await);
     };
-    let base =
-        Version::from_str(base).map_err(|_| anyhow!("{base:?} isn't an Archipelago version"))?;
+    let base = Version::from_str(base)
+        .map_err(|_| for_client(format!("{base:?} isn't an Archipelago version")))?;
     if !index_manager.offers(&base).await {
-        return Err(anyhow!("This lobby doesn't offer Archipelago {base}"));
+        return Err(for_client(format!(
+            "This lobby doesn't offer Archipelago {base}"
+        )));
     }
 
     Ok(base)
@@ -827,7 +829,7 @@ async fn options_gen_api<'a>(
     let base = requested_base(index_manager, base).await?;
     let index = index_manager.index_for(&base).await?;
     let Some(apworld) = index.worlds.get(apworld_name) else {
-        Err(anyhow!("Unknown apworld"))?
+        Err(for_client("Unknown apworld"))?
     };
     let mut apworlds: Vec<(String, String)> = index
         .worlds
@@ -842,7 +844,7 @@ async fn options_gen_api<'a>(
         .rev()
         .collect();
     if !versions.contains(&version.to_string()) {
-        Err(anyhow!("Unknown version for this apworld"))?
+        Err(for_client("Unknown version for this apworld"))?
     }
     let display_name = apworld.display_name.clone();
     drop(index);
@@ -912,7 +914,7 @@ async fn options_apworld_versions<'a>(
         let wanted_base = requested_base(index_manager, base).await?;
         let index = index_manager.index_for(&wanted_base).await?;
         let Some(apworld) = index.worlds.get(apworld_name) else {
-            Err(anyhow!("Unknown apworld"))?
+            Err(for_client("Unknown apworld"))?
         };
         apworld
             .versions
