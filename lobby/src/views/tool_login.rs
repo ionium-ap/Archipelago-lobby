@@ -46,8 +46,6 @@ use crate::{Context, LobbyConfig, TplContext};
 /// How long the tool has to exchange a code for a token
 const CODE_TTL: Duration = Duration::from_secs(120);
 const CODE_KEY_PREFIX: &str = "tool_login_code:";
-/// Longest `client_id` a tool can give
-const MAX_CLIENT_ID: usize = 64;
 
 /// The query of `/auth/tool/authorize`, and the form its page posts. Every field is optional so
 /// that a missing one gets an OAuth error rather than Rocket's.
@@ -91,10 +89,11 @@ enum AuthorizeError {
     },
 }
 
-/// A name a tool gave: its `client_id`, or the `label` of its login
+/// A name a tool gave: its `client_id`, or the `label` of its login. Both are held to the
+/// label's limit, since a login without a `label` is listed under its `client_id`.
 fn is_valid_name(name: &str) -> bool {
     !name.trim().is_empty()
-        && name.chars().count() <= MAX_CLIENT_ID
+        && name.chars().count() <= crate::db::API_TOKEN_MAX_LABEL
         && !name.chars().any(char::is_control)
 }
 
@@ -555,6 +554,7 @@ pub fn routes() -> Vec<rocket::Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::API_TOKEN_MAX_LABEL;
     use crate::test_utils::{redis_pool, start_valkey};
 
     const STATE: &str = "abcDEF0123456789_-xyz";
@@ -613,7 +613,10 @@ mod tests {
                 .label,
             "generator"
         );
-        assert!(with(|p| p.label = Some("é".repeat(64))).validate().is_ok());
+        // The limit counts characters, not bytes
+        assert!(with(|p| p.label = Some("é".repeat(API_TOKEN_MAX_LABEL)))
+            .validate()
+            .is_ok());
     }
 
     #[test]
@@ -655,7 +658,9 @@ mod tests {
     fn test_a_bad_client_is_told_to_the_user() {
         assert!(to_user(with(|p| p.client_id = None)));
         assert!(to_user(with(|p| p.client_id = Some("".into()))));
-        assert!(to_user(with(|p| p.client_id = Some("a".repeat(65)))));
+        assert!(to_user(with(
+            |p| p.client_id = Some("a".repeat(API_TOKEN_MAX_LABEL + 1))
+        )));
         assert!(to_user(with(|p| p.client_id = Some("gen\nerator".into()))));
     }
 
@@ -684,7 +689,7 @@ mod tests {
             |p| p.code_challenge = Some(format!("{CHALLENGE}="))
         )));
         assert!(to_tool("invalid_request")(with(
-            |p| p.label = Some("a".repeat(65))
+            |p| p.label = Some("a".repeat(API_TOKEN_MAX_LABEL + 1))
         )));
         assert!(to_tool("invalid_request")(with(
             |p| p.label = Some("Gen\non laptop".into())
