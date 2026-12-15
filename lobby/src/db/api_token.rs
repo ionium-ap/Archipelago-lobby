@@ -92,26 +92,40 @@ pub async fn create_api_token(
     Ok(token)
 }
 
+/// How old a token's `last_used_at` gets before a use of it is written down. A tool polling the
+/// lobby every few seconds would otherwise write the token's row on each request.
+const LAST_USED_REFRESH_MINUTES: i32 = 1;
+
 /// The user a token belongs to, if it's one that still works. Using it keeps it working for
-/// another [`API_TOKEN_UNUSED_DAYS`] days.
+/// another [`API_TOKEN_UNUSED_DAYS`] days, counted from its last use to within
+/// [`LAST_USED_REFRESH_MINUTES`].
 #[tracing::instrument(skip_all)]
 pub async fn use_api_token(token: &str, conn: &mut AsyncPgConnection) -> Result<Option<i64>> {
     if !token.starts_with(API_TOKEN_PREFIX) {
         return Ok(None);
     }
 
-    let user_id = diesel::update(
-        api_tokens::table
-            .filter(api_tokens::token_hash.eq(hash_api_token(token)))
-            .filter(api_tokens::last_used_at.gt(now - API_TOKEN_UNUSED_DAYS.days())),
-    )
-    .set(api_tokens::last_used_at.eq(now))
-    .returning(api_tokens::user_id)
-    .get_result::<i64>(conn)
-    .await
-    .optional()?;
+    let last_used_is_stale = api_tokens::last_used_at.lt(now - LAST_USED_REFRESH_MINUTES.minutes());
+    let Some((id, user_id, stale)) = api_tokens::table
+        .filter(api_tokens::token_hash.eq(hash_api_token(token)))
+        .filter(api_tokens::last_used_at.gt(now - API_TOKEN_UNUSED_DAYS.days()))
+        .select((api_tokens::id, api_tokens::user_id, last_used_is_stale))
+        .get_result::<(Uuid, i64, bool)>(conn)
+        .await
+        .optional()?
+    else {
+        return Ok(None);
+    };
 
-    Ok(user_id)
+    if stale {
+        // Checked again, so that of the requests that arrive together, only one writes
+        diesel::update(api_tokens::table.find(id).filter(last_used_is_stale))
+            .set(api_tokens::last_used_at.eq(now))
+            .execute(conn)
+            .await?;
+    }
+
+    Ok(Some(user_id))
 }
 
 /// The user's tokens that still work, most recently used first
