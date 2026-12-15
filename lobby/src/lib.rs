@@ -167,11 +167,24 @@ async fn forbidden<'r>(req: &'r Request<'r>) -> CaughtResponse {
     Ok(Either::Left(Redirect::to("/")))
 }
 
-/// Only a tool's token that couldn't be looked up ends here: the lobby's own 503s are
-/// answered by their routes. Not a 401, which would tell the tool to throw the token away.
+/// For a tool, only a token that couldn't be looked up ends here: the lobby's own 503s are
+/// answered by their routes. Not a 401, which would tell the tool to throw the token away. A
+/// browser has no token, so it is told something more general, like on the other catchers.
 #[catch(503)]
-fn service_unavailable() -> error::BearerError {
-    error::BearerError::plain(Status::ServiceUnavailable, session::TOKEN_LOOKUP_FAILED)
+async fn service_unavailable<'r>(req: &'r Request<'r>) -> CaughtResponse {
+    if session::is_api_token_request(req) {
+        return Ok(Either::Right(error::BearerError::plain(
+            Status::ServiceUnavailable,
+            session::TOKEN_LOOKUP_FAILED,
+        )));
+    }
+
+    let ctx = req.rocket().state::<Context>().unwrap();
+    let session = Session::from_request_sync(req);
+    session
+        .push_error("The lobby can't do that right now: try again later", ctx)
+        .await?;
+    Ok(Either::Left(Redirect::to("/")))
 }
 
 #[catch(422)]
