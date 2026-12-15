@@ -101,34 +101,52 @@ impl<'r> FromRequest<'r> for &'r RedirectTo {
     }
 }
 
-/// What a tool is told when the lobby itself failed. The details are only logged.
-const INTERNAL_ERROR_FOR_TOOL: &str = "The lobby ran into a problem: try again later";
+/// What a client is told when the lobby itself failed. The details are only logged.
+const INTERNAL_ERROR_MESSAGE: &str = "The lobby ran into a problem: try again later";
+
+/// Where an error comes from, told by the types in its chain of causes
+#[derive(Debug, PartialEq)]
+enum Cause {
+    /// One of the lobby's own messages, from `anyhow!` or `bail!`, meant for whoever sent the
+    /// request
+    Request,
+    /// A record the database doesn't have
+    NotFound,
+    /// A failure of what the lobby runs on, such as the database. The client should try again
+    /// later rather than change its request, and isn't shown the details.
+    Internal,
+}
+
+fn cause_of(error: &anyhow::Error) -> Cause {
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<diesel::result::Error>() {
+            if matches!(error, diesel::result::Error::NotFound) {
+                return Cause::NotFound;
+            }
+            return Cause::Internal;
+        }
+        if cause.is::<diesel_async::pooled_connection::deadpool::PoolError>()
+            || cause.is::<deadpool_redis::PoolError>()
+            || cause.is::<redis::RedisError>()
+            || cause.is::<std::io::Error>()
+            || cause.is::<reqwest::Error>()
+            || cause.is::<git2::Error>()
+            || cause.is::<tokio::task::JoinError>()
+        {
+            return Cause::Internal;
+        }
+    }
+    Cause::Request
+}
 
 impl Error {
-    /// The status and message a tool gets for this error. The lobby's own refusals are plain
-    /// messages, from `anyhow!` or `bail!`, and are the request's fault. A failure of what the
-    /// lobby runs on, such as the database, is the lobby's: the tool should try again later
-    /// rather than change its request, and isn't shown the details.
+    /// The status and message a tool gets for this error, see [`Cause`]
     fn for_tool(&self) -> (Status, String) {
-        for cause in self.0.chain() {
-            if let Some(error) = cause.downcast_ref::<diesel::result::Error>() {
-                if matches!(error, diesel::result::Error::NotFound) {
-                    return (Status::NotFound, self.0.to_string());
-                }
-                return (Status::InternalServerError, INTERNAL_ERROR_FOR_TOOL.into());
-            }
-            if cause.is::<diesel_async::pooled_connection::deadpool::PoolError>()
-                || cause.is::<deadpool_redis::PoolError>()
-                || cause.is::<redis::RedisError>()
-                || cause.is::<std::io::Error>()
-                || cause.is::<reqwest::Error>()
-                || cause.is::<git2::Error>()
-                || cause.is::<tokio::task::JoinError>()
-            {
-                return (Status::InternalServerError, INTERNAL_ERROR_FOR_TOOL.into());
-            }
+        match cause_of(&self.0) {
+            Cause::Request => (Status::BadRequest, self.0.to_string()),
+            Cause::NotFound => (Status::NotFound, self.0.to_string()),
+            Cause::Internal => (Status::InternalServerError, INTERNAL_ERROR_MESSAGE.into()),
         }
-        (Status::BadRequest, self.0.to_string())
     }
 }
 
@@ -218,9 +236,22 @@ impl Responder<'_, 'static> for BearerError {
     }
 }
 
+impl ApiError {
+    /// The message sent with this error. A route that sets a status means its message for the
+    /// client, but a failure of the lobby that only fell through to a 5xx keeps its details to
+    /// the log.
+    fn message(&self) -> String {
+        if self.status.code >= 500 && cause_of(&self.error) == Cause::Internal {
+            tracing::error!(error = ?self.error, status = self.status.code, "Request failed");
+            return INTERNAL_ERROR_MESSAGE.into();
+        }
+        self.error.to_string()
+    }
+}
+
 impl Responder<'_, 'static> for ApiError {
     fn respond_to(self, _: &Request<'_>) -> response::Result<'static> {
-        let error = self.error.to_string();
+        let error = self.message();
         Response::build()
             .status(self.status)
             .sized_body(error.len(), Cursor::new(error))
@@ -266,7 +297,7 @@ mod tests {
 
     #[test]
     fn a_failure_of_the_lobby_is_a_500_without_its_details() {
-        let internal = (Status::InternalServerError, INTERNAL_ERROR_FOR_TOOL.into());
+        let internal = (Status::InternalServerError, INTERNAL_ERROR_MESSAGE.into());
 
         let database: Result<()> = Err(diesel::result::Error::BrokenTransactionManager.into());
         assert_eq!(
@@ -283,5 +314,40 @@ mod tests {
         ))
         .into());
         assert_eq!(for_tool(queue), internal);
+    }
+
+    fn api_message(result: ApiResult<()>) -> String {
+        result.unwrap_err().message()
+    }
+
+    #[test]
+    fn an_api_failure_of_the_lobby_hides_its_details() {
+        // Through `?`, which makes it a 500
+        let database: ApiResult<()> = Err(diesel::result::Error::BrokenTransactionManager.into());
+        assert_eq!(api_message(database), INTERNAL_ERROR_MESSAGE);
+
+        let queue: Result<()> = Err(redis::RedisError::from(std::io::Error::other("reset")).into());
+        assert_eq!(
+            api_message(queue.status(Status::ServiceUnavailable)),
+            INTERNAL_ERROR_MESSAGE
+        );
+    }
+
+    #[test]
+    fn an_api_message_the_lobby_meant_is_kept() {
+        // A status the route chose: its message is for the client, whatever the cause
+        let missing: Result<()> = Err(diesel::result::Error::NotFound.into());
+        assert_eq!(
+            api_message(
+                missing
+                    .context("Couldn't find the room")
+                    .status(Status::NotFound)
+            ),
+            "Couldn't find the room"
+        );
+
+        // A 500 with one of the lobby's own messages
+        let refused: ApiResult<()> = Err(anyhow!("The generation has no output").into());
+        assert_eq!(api_message(refused), "The generation has no output");
     }
 }
