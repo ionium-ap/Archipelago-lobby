@@ -104,13 +104,17 @@ impl<'r> FromRequest<'r> for &'r RedirectTo {
 /// What a client is told when the lobby itself failed. The details are only logged.
 const INTERNAL_ERROR_MESSAGE: &str = "The lobby ran into a problem: try again later";
 
-/// A message for whoever sent the request, such as why it was refused. A tool is only shown
-/// these: anything else that fails on a route it can reach is answered as a failure of the
-/// lobby, and only logged. Build one with [`for_client`].
+/// A message for whoever sent the request, such as why it was refused. Build one with
+/// [`for_client`]. Which messages need it depends on how the route answers:
 ///
-/// A browser is shown every message whatever its type, and a tool can only send GET requests,
-/// so only the messages of the GET routes need this. A message the API sends with a status
-/// below 500 is shown without it too.
+/// - A route that returns [`Error`] shows a browser every message, on the page it redirects
+///   to. A tool is only shown these, or one about a record or file that isn't there: anything
+///   else is answered as a failure of the lobby, and only logged. A tool can only send GET
+///   requests, so on these routes only the messages of the GET routes need it.
+/// - A route that returns [`ApiError`] shows any message sent with a status below 500, to
+///   whoever asked. With a 5xx, whether the route set it or `?` did, only these and a message
+///   about something that isn't there are shown, to browsers as much as tools. On these
+///   routes, a message meant for the user and sent with a 5xx needs it, whatever the method.
 #[derive(Debug)]
 pub struct ForClient(String);
 

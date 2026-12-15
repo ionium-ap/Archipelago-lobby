@@ -95,13 +95,13 @@ async fn gen_room_status<'a>(
 
     if !is_my_room {
         Err(for_client(
-            "Cannot cancel generation for a room that isn't yours",
+            "Cannot view generation status for a room that isn't yours",
         ))?
     }
 
     let Some(current_gen) = db::get_generation_for_room(room_id, &mut conn).await? else {
         Err(for_client(
-            "Cannot get generatio info, there's none in progress",
+            "Cannot get generation info, there's none in progress",
         ))?
     };
 
