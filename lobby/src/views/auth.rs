@@ -23,7 +23,7 @@ fn login_discord(
     cookies: &CookieJar,
 ) -> Result<Redirect> {
     if let Some(redirect) = redirect {
-        if redirect.starts_with('/') {
+        if is_lobby_path(&redirect) {
             session.redirect_on_login = Some(redirect);
         }
     }
@@ -86,11 +86,46 @@ async fn login_discord_callback(
         return Ok(Redirect::to("/"));
     }
 
-    if let Some(redirect) = session.redirect_on_login {
+    // Checked again here, for a session saved before the check was what it is now
+    if let Some(redirect) = session.redirect_on_login.filter(|r| is_lobby_path(r)) {
         return Ok(Redirect::to(redirect));
     }
 
     Ok(Redirect::to("/"))
+}
+
+/// Whether `redirect` is a path on the lobby, which is all a login may send the user back to.
+/// A browser takes `//host` and `/\host` as another site. It also drops tabs and newlines from
+/// a URL before reading it, which would make `/\t/host` one too, so no control character is
+/// allowed.
+fn is_lobby_path(redirect: &str) -> bool {
+    let mut chars = redirect.chars();
+    chars.next() == Some('/')
+        && !matches!(chars.next(), Some('/' | '\\'))
+        && !redirect.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_lobby_path;
+
+    #[test]
+    fn a_login_only_sends_the_user_back_to_the_lobby() {
+        for path in ["/", "/room/42", "/auth/tool/authorize?state=a%2F%2Fb"] {
+            assert!(is_lobby_path(path), "{path:?} should be allowed");
+        }
+        for path in [
+            "",
+            "room/42",
+            "https://evil.example/",
+            "//evil.example/",
+            "/\\evil.example/",
+            "/\t/evil.example/",
+            "/\n/evil.example/",
+        ] {
+            assert!(!is_lobby_path(path), "{path:?} should be refused");
+        }
+    }
 }
 
 #[tracing::instrument(skip_all)]
