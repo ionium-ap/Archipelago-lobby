@@ -307,10 +307,30 @@ impl Session {
         })
     }
 
-    /// A token from a tool can only read
-    fn allows(&self, request: &Request<'_>) -> bool {
-        !self.api_token || matches!(request.method(), Method::Get | Method::Head)
+    /// Why a tool's token can't make this request, if it can't. A token that doesn't work is
+    /// refused on every route, even one open to anyone: answered as a visitor instead, the tool
+    /// would never learn it has to log in again. It is checked before the method, so that the
+    /// tool is told to log in again rather than that it can only read.
+    fn token_refusal<T>(&self, method: Method) -> Option<Outcome<T, crate::error::Error>> {
+        if !self.api_token {
+            return None;
+        }
+        if !self.is_logged_in {
+            return Some(token_not_working_error());
+        }
+        if !matches!(method, Method::Get | Method::Head) {
+            return Some(read_only_token_error());
+        }
+        None
     }
+}
+
+/// The 401 catcher tells the tool that its login expired or was revoked
+fn token_not_working_error<T>() -> Outcome<T, crate::error::Error> {
+    Outcome::Error((
+        Status::Unauthorized,
+        anyhow!("The tool's login has expired or was revoked").into(),
+    ))
 }
 
 fn read_only_token_error<T>() -> Outcome<T, crate::error::Error> {
@@ -338,8 +358,8 @@ impl<'r> FromRequest<'r> for Session {
         let Some(new_session) = Session::from_request_async(request).await else {
             return token_lookup_failed();
         };
-        if !new_session.allows(request) {
-            return read_only_token_error();
+        if let Some(refusal) = new_session.token_refusal(request.method()) {
+            return refusal;
         }
         Outcome::Success(new_session)
     }
@@ -384,8 +404,8 @@ impl<'r> FromRequest<'r> for LoggedInSession {
         let Some(new_session) = Session::from_request_async(request).await else {
             return token_lookup_failed();
         };
-        if !new_session.allows(request) {
-            return read_only_token_error();
+        if let Some(refusal) = new_session.token_refusal(request.method()) {
+            return refusal;
         }
 
         if new_session.is_admin {
@@ -426,5 +446,52 @@ impl<'r> FromRequest<'r> for AdminSession {
             Status::Unauthorized,
             crate::error::Error(anyhow!("You need to be admin")),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(api_token: bool, user_id: Option<i64>) -> Session {
+        Session {
+            is_admin: false,
+            is_logged_in: user_id.is_some(),
+            user_id,
+            redirect_on_login: None,
+            uuid: Uuid::new_v4(),
+            api_token,
+        }
+    }
+
+    fn refusal(session: &Session, method: Method) -> Option<Status> {
+        match session.token_refusal::<()>(method)? {
+            Outcome::Error((status, _)) => Some(status),
+            _ => panic!("A refusal must be an error"),
+        }
+    }
+
+    #[test]
+    fn a_working_token_can_only_read() {
+        let session = session(true, Some(1));
+        assert_eq!(refusal(&session, Method::Get), None);
+        assert_eq!(refusal(&session, Method::Head), None);
+        assert_eq!(refusal(&session, Method::Post), Some(Status::Forbidden));
+    }
+
+    #[test]
+    fn a_token_that_doesnt_work_is_told_to_log_in_again() {
+        let session = session(true, None);
+        assert_eq!(refusal(&session, Method::Get), Some(Status::Unauthorized));
+        assert_eq!(refusal(&session, Method::Post), Some(Status::Unauthorized));
+    }
+
+    #[test]
+    fn a_browser_is_never_refused_here() {
+        for user_id in [None, Some(1)] {
+            let session = session(false, user_id);
+            assert_eq!(refusal(&session, Method::Get), None);
+            assert_eq!(refusal(&session, Method::Post), None);
+        }
     }
 }
