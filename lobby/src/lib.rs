@@ -198,10 +198,17 @@ struct MetricsRoute(PrometheusMetrics, QueueCounters, RoomMetrics);
 #[rocket::async_trait]
 impl Handler for MetricsRoute {
     async fn handle<'r>(&self, req: &'r Request<'_>, data: Data<'r>) -> Outcome<'r> {
-        let rocket::outcome::Outcome::Success(_admin_session) = req.guard::<AdminSession>().await
-        else {
-            return Outcome::Error(Status::Forbidden);
-        };
+        match req.guard::<AdminSession>().await {
+            rocket::outcome::Outcome::Success(_admin_session) => {}
+            // A tool gets the same answers as on any other route: the catchers tell it
+            // whether its login doesn't work or only lacks the rights
+            rocket::outcome::Outcome::Error((status, _)) if session::is_api_token_request(req) => {
+                return Outcome::Error(status)
+            }
+            // A scraper gets a plain 403, not the browser's redirect to a page
+            // that would read as a successful scrape
+            _ => return Outcome::from(req, (Status::Forbidden, "You need to be admin")),
+        }
 
         let yaml_validation_queue = req.rocket().state::<YamlValidationQueue>().unwrap();
         let ctx = req.rocket().state::<Context>().unwrap();
