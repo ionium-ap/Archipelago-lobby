@@ -173,17 +173,35 @@ impl AuthorizeParams {
             Some(_) => return Err(to_tool("invalid_request", "Invalid label")),
         };
 
-        Ok(AuthorizeRequest {
+        let request = AuthorizeRequest {
             client_id: client_id.to_string(),
             redirect_uri: redirect_uri.to_string(),
             state: state.to_string(),
             code_challenge: code_challenge.to_string(),
             label: label.to_string(),
-        })
+        };
+        let fits = request
+            .return_path()
+            .is_ok_and(|path| path.len() <= MAX_RETURN_PATH);
+        if !fits {
+            return Err(to_tool("invalid_request", "The request is too long"));
+        }
+        Ok(request)
     }
 }
 
+/// The longest [`AuthorizeRequest::return_path`]. It is kept in the session cookie while the
+/// user logs in, and a browser drops a cookie over about 4 KB without a word, which would send
+/// the user back to the login over and over. Encrypted and in base64, this leaves the cookie
+/// near 3 KB.
+const MAX_RETURN_PATH: usize = 2048;
+
 impl AuthorizeRequest {
+    /// Where the user comes back to after logging in, to see this request again
+    fn return_path(&self) -> Result<String> {
+        with_query("/auth/tool/authorize", &self.as_query())
+    }
+
     /// The query that makes this request again, for coming back after logging in
     fn as_query(&self) -> Vec<(&'static str, &str)> {
         vec![
@@ -324,8 +342,7 @@ async fn authorize_page<'a>(
 
     let user_id = session.user_id.filter(|_| session.is_logged_in);
     let Some(user_id) = user_id.filter(|_| !session.api_token) else {
-        let back_here = with_query("/auth/tool/authorize", &request.as_query())?;
-        let login = with_query("/auth/login", &[("redirect", &back_here)])?;
+        let login = with_query("/auth/login", &[("redirect", &request.return_path()?)])?;
         return Ok(AuthorizePage::Redirect(Redirect::to(login)));
     };
 
@@ -725,7 +742,7 @@ mod tests {
     #[test]
     fn test_login_redirect_comes_back() {
         let request = params().validate().unwrap();
-        let back_here = with_query("/auth/tool/authorize", &request.as_query()).unwrap();
+        let back_here = request.return_path().unwrap();
         let login = with_query("/auth/login", &[("redirect", &back_here)]).unwrap();
         assert!(login.starts_with("/auth/login?redirect=%2Fauth%2Ftool%2Fauthorize%3F"));
 
@@ -745,6 +762,28 @@ mod tests {
             decision: None,
         };
         assert_eq!(again.validate(), Ok(request));
+    }
+
+    #[test]
+    fn test_a_request_too_long_to_come_back_to_is_refused() {
+        // Each field within its own limit, but too long together once percent-encoded
+        let long = with(|p| {
+            p.redirect_uri = Some(format!("{REDIRECT_URI}?{}", "é".repeat(300)));
+            p.state = Some("ü".repeat(250));
+            p.label = Some("あ".repeat(API_TOKEN_MAX_LABEL));
+        });
+        assert!(to_tool("invalid_request")(long));
+
+        // The longest ASCII values each field allows still fit
+        let longest_ascii = with(|p| {
+            p.client_id = Some("c".repeat(API_TOKEN_MAX_LABEL));
+            p.redirect_uri = Some(format!("{REDIRECT_URI}?{}", "q".repeat(400)));
+            p.state = Some("s".repeat(512));
+            p.code_challenge = Some("x".repeat(128));
+            p.label = Some("l".repeat(API_TOKEN_MAX_LABEL));
+        });
+        let request = longest_ascii.validate().unwrap();
+        assert!(request.return_path().unwrap().len() <= MAX_RETURN_PATH);
     }
 
     fn query_value(url: &Url, key: &str) -> Option<String> {
