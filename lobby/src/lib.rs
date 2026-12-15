@@ -123,7 +123,12 @@ type CaughtResponse = crate::error::Result<Either<Redirect, error::BearerError>>
 async fn unauthorized<'r>(req: &'r Request<'r>) -> CaughtResponse {
     if session::is_api_token_request(req) {
         // Only a login that doesn't work is a 401, so that the tool knows to log in again
-        let session = Session::from_request_async(req).await;
+        let Some(session) = Session::from_request_async(req).await else {
+            return Ok(Either::Right(error::BearerError::plain(
+                Status::ServiceUnavailable,
+                session::TOKEN_LOOKUP_FAILED,
+            )));
+        };
         return Ok(Either::Right(if session.is_logged_in {
             error::BearerError::insufficient_scope("Your account isn't allowed to do that")
         } else {
@@ -160,6 +165,13 @@ async fn forbidden<'r>(req: &'r Request<'r>) -> CaughtResponse {
         .push_error("You don't have the rights to do that", ctx)
         .await?;
     Ok(Either::Left(Redirect::to("/")))
+}
+
+/// Only a tool's token that couldn't be looked up ends here: the lobby's own 503s are
+/// answered by their routes. Not a 401, which would tell the tool to throw the token away.
+#[catch(503)]
+fn service_unavailable() -> error::BearerError {
+    error::BearerError::plain(Status::ServiceUnavailable, session::TOKEN_LOOKUP_FAILED)
 }
 
 #[catch(422)]
@@ -405,7 +417,12 @@ pub async fn main() -> crate::error::Result<()> {
         .mount("/queues", views::queues::routes())
         .register(
             "/",
-            catchers![unauthorized, forbidden, unprocessable_entity],
+            catchers![
+                unauthorized,
+                forbidden,
+                service_unavailable,
+                unprocessable_entity
+            ],
         )
         .manage(ctx)
         .manage(discord_config)

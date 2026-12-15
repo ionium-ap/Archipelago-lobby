@@ -26,7 +26,7 @@ use crate::{
 use crate::{generation::get_slots, views::YamlContent};
 use crate::{
     jobs::GenerationOutDir,
-    session::{AdminSession, Session},
+    session::{AdminSession, ChangesData, Session},
     Context,
 };
 
@@ -371,11 +371,12 @@ pub(crate) async fn yaml_info(
 }
 
 #[get("/room/<room_id>/retry/<yaml_id>")]
-#[tracing::instrument(skip(session, index_manager, yaml_validation_queue, ctx))]
+#[tracing::instrument(skip(session, _changes, index_manager, yaml_validation_queue, ctx))]
 pub(crate) async fn retry_yaml(
     room_id: RoomId,
     yaml_id: YamlId,
     session: LoggedInSession,
+    _changes: ChangesData,
     index_manager: &State<IndexManager>,
     yaml_validation_queue: &State<YamlValidationQueue>,
     ctx: &State<Context>,
@@ -414,9 +415,10 @@ pub(crate) async fn retry_yaml(
 }
 
 #[get("/room/<room_id>/refresh_patches")]
-#[tracing::instrument(skip(_session, gen_output_dir, ctx))]
+#[tracing::instrument(skip(_session, _changes, gen_output_dir, ctx))]
 pub(crate) async fn refresh_patches(
     _session: AdminSession,
+    _changes: ChangesData,
     room_id: RoomId,
     gen_output_dir: &State<GenerationOutDir>,
     ctx: &State<Context>,

@@ -12,7 +12,7 @@ use crate::{
     generation::get_generation_info,
     index_manager::IndexManager,
     jobs::{GenerationOutDir, GenerationParams, GenerationQueue},
-    session::LoggedInSession,
+    session::{ChangesData, LoggedInSession},
     yaml::read_yaml,
 };
 use apwm::Index;
@@ -149,10 +149,11 @@ async fn gen_room_status<'a>(
 }
 
 #[rocket::get("/room/<room_id>/generation/start")]
-#[tracing::instrument(skip(session, redirect_to, gen_queue, index_manager, ctx))]
+#[tracing::instrument(skip(session, _changes, redirect_to, gen_queue, index_manager, ctx))]
 async fn gen_room_start(
     room_id: RoomId,
     session: LoggedInSession,
+    _changes: ChangesData,
     redirect_to: &RedirectTo,
     gen_queue: &State<GenerationQueue>,
     index_manager: &State<IndexManager>,
@@ -188,10 +189,11 @@ async fn gen_room_start(
 }
 
 #[rocket::get("/room/<room_id>/generation/cancel")]
-#[tracing::instrument(skip(session, redirect_to, gen_queue, ctx))]
+#[tracing::instrument(skip(session, _changes, redirect_to, gen_queue, ctx))]
 async fn gen_room_cancel(
     room_id: RoomId,
     session: LoggedInSession,
+    _changes: ChangesData,
     redirect_to: &RedirectTo,
     gen_queue: &State<GenerationQueue>,
     ctx: &State<Context>,

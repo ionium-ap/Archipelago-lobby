@@ -7,7 +7,7 @@ use crate::error::{Error, RedirectTo, Result, WithContext};
 use crate::generation::get_generation_info;
 use crate::index_manager::IndexManager;
 use crate::jobs::{GenerationOutDir, YamlValidationQueue};
-use crate::session::{LoggedInSession, Session};
+use crate::session::{ChangesData, LoggedInSession, Session};
 use crate::utils::{NamedBuf, ZipFile};
 use crate::views::api;
 use crate::views::filters;
@@ -307,12 +307,13 @@ fn build_unsupported_games_messages(
 }
 
 #[get("/room/<room_id>/delete_bundle/<bundle_id>")]
-#[tracing::instrument(skip(redirect_to, session, ctx))]
+#[tracing::instrument(skip(redirect_to, session, _changes, ctx))]
 pub async fn delete_bundle(
     redirect_to: &RedirectTo,
     room_id: RoomId,
     bundle_id: BundleId,
     session: LoggedInSession,
+    _changes: ChangesData,
     ctx: &State<Context>,
 ) -> Result<Redirect> {
     redirect_to.set(&format!("/room/{room_id}"));
@@ -341,12 +342,13 @@ pub async fn delete_bundle(
 }
 
 #[get("/room/<room_id>/delete/<yaml_id>")]
-#[tracing::instrument(skip(redirect_to, session, ctx))]
+#[tracing::instrument(skip(redirect_to, session, _changes, ctx))]
 pub async fn delete_yaml(
     redirect_to: &RedirectTo,
     room_id: RoomId,
     yaml_id: YamlId,
     session: LoggedInSession,
+    _changes: ChangesData,
     ctx: &State<Context>,
 ) -> Result<Redirect> {
     redirect_to.set(&format!("/room/{room_id}"));

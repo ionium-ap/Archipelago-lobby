@@ -266,9 +266,13 @@ pub fn is_api_token_request(request: &Request<'_>) -> bool {
 impl Session {
     /// The request's session: from its token if a tool sent one, otherwise from
     /// its cookie. The token is only looked up once per request.
-    pub async fn from_request_async(request: &Request<'_>) -> Session {
+    ///
+    /// `None` when the token couldn't be looked up, such as while the database is down. That
+    /// says nothing about whether the token works, so it must not be answered as a login that
+    /// has expired: the tool would throw away a token that is still good.
+    pub async fn from_request_async(request: &Request<'_>) -> Option<Session> {
         let Some(token) = api_token_of(request) else {
-            return Session::from_request_sync(request);
+            return Some(Session::from_request_sync(request));
         };
 
         request
@@ -277,27 +281,30 @@ impl Session {
             .clone()
     }
 
-    async fn from_api_token(token: &str, request: &Request<'_>) -> Session {
+    async fn from_api_token(token: &str, request: &Request<'_>) -> Option<Session> {
         let ctx = request.rocket().state::<Context>().unwrap();
         let user_id = match ctx.db_pool.get().await {
             Ok(mut conn) => crate::db::use_api_token(token, &mut conn).await,
             Err(e) => Err(e.into()),
         };
-        let user_id = user_id.unwrap_or_else(|e| {
-            tracing::warn!(error = %e.0, "Couldn't check an API token");
-            None
-        });
+        let user_id = match user_id {
+            Ok(user_id) => user_id,
+            Err(e) => {
+                tracing::error!(error = %e.0, "Couldn't check an API token");
+                return None;
+            }
+        };
 
         let config = request.rocket().state::<DiscordConfig>().unwrap();
         let user_id = user_id.filter(|&id| !is_banned(id, config));
-        Session {
+        Some(Session {
             is_admin: is_admin(user_id, request),
             is_logged_in: user_id.is_some(),
             user_id,
             redirect_on_login: None,
             uuid: Uuid::new_v4(),
             api_token: true,
-        }
+        })
     }
 
     /// A token from a tool can only read
@@ -313,16 +320,48 @@ fn read_only_token_error<T>() -> Outcome<T, crate::error::Error> {
     ))
 }
 
+/// What a tool is told when its token couldn't be looked up
+pub const TOKEN_LOOKUP_FAILED: &str = "The lobby couldn't check your login right now: try again";
+
+fn token_lookup_failed<T>() -> Outcome<T, crate::error::Error> {
+    Outcome::Error((
+        Status::ServiceUnavailable,
+        anyhow!(TOKEN_LOOKUP_FAILED).into(),
+    ))
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for Session {
     type Error = crate::error::Error;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let new_session = Session::from_request_async(request).await;
+        let Some(new_session) = Session::from_request_async(request).await else {
+            return token_lookup_failed();
+        };
         if !new_session.allows(request) {
             return read_only_token_error();
         }
         Outcome::Success(new_session)
+    }
+}
+
+/// Marks a GET route that changes something, such as a delete link, and refuses it to a tool's
+/// token, which can only read. The session guards already refuse a token every method but GET
+/// and HEAD, so only the GET routes that write need this. Add it to any new one.
+pub struct ChangesData(());
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ChangesData {
+    type Error = crate::error::Error;
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        match Session::from_request_async(request).await {
+            None => token_lookup_failed(),
+            // A token that doesn't work is let through, for the session guard to tell the
+            // tool to log in again rather than that it can only read
+            Some(session) if session.api_token && session.is_logged_in => read_only_token_error(),
+            Some(_) => Outcome::Success(ChangesData(())),
+        }
     }
 }
 
@@ -342,7 +381,9 @@ impl<'r> FromRequest<'r> for LoggedInSession {
     type Error = crate::error::Error;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let new_session = Session::from_request_async(request).await;
+        let Some(new_session) = Session::from_request_async(request).await else {
+            return token_lookup_failed();
+        };
         if !new_session.allows(request) {
             return read_only_token_error();
         }
@@ -366,8 +407,8 @@ impl<'r> FromRequest<'r> for AdminSession {
         let session = Session::from_request(request).await;
         let session = match session {
             Outcome::Success(session) => session,
-            Outcome::Error((Status::Forbidden, e)) => {
-                return Outcome::Error((Status::Forbidden, e))
+            Outcome::Error((status @ (Status::Forbidden | Status::ServiceUnavailable), e)) => {
+                return Outcome::Error((status, e))
             }
             _ => {
                 return Outcome::Error((

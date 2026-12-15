@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{RedirectTo, Result};
 use crate::index_manager::IndexManager;
-use crate::session::{AdminSession, LoggedInSession};
+use crate::session::{AdminSession, ChangesData, LoggedInSession};
 use crate::utils::{RenamedFile, ZipFile};
 use crate::views::filters;
 use crate::views::options_gen::{base_query, requested_base, selectable_bases};
@@ -141,6 +141,7 @@ async fn refresh_worlds(
     yaml_validation_queue: &State<YamlValidationQueue>,
     ctx: &State<Context>,
     _session: AdminSession,
+    _changes: ChangesData,
 ) -> Result<()> {
     let old_index = index_manager.snapshot().await;
     index_manager.update().await?;

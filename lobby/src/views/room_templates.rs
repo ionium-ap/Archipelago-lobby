@@ -4,7 +4,7 @@ use crate::{
     db::{self, ApVersion, NewRoomTemplate, RoomTemplate, RoomTemplateId},
     error::RedirectTo,
     index_manager::IndexManager,
-    session::LoggedInSession,
+    session::{ChangesData, LoggedInSession},
 };
 use anyhow::anyhow;
 use askama::Template;
@@ -341,11 +341,12 @@ async fn edit_tpl_submit<'a>(
 }
 
 #[get("/room-templates/<tpl_id>/delete")]
-#[tracing::instrument(skip(ctx, session))]
+#[tracing::instrument(skip(ctx, session, _changes))]
 async fn delete_template(
     ctx: &State<Context>,
     tpl_id: RoomTemplateId,
     session: LoggedInSession,
+    _changes: ChangesData,
 ) -> Result<Redirect> {
     let mut conn = ctx.db_pool.get().await?;
     let tpl = db::get_room_template_by_id(tpl_id, &mut conn).await?;

@@ -3,7 +3,7 @@ use crate::db::{self, ApVersion, Room, RoomId, RoomTemplateId, YamlValidationSta
 use crate::error::{Error, RedirectTo, Result, WithContext};
 use crate::index_manager::IndexManager;
 use crate::jobs::YamlValidationQueue;
-use crate::session::LoggedInSession;
+use crate::session::{ChangesData, LoggedInSession};
 use crate::yaml::{games_of_yaml, queue_yaml_validation, revalidate_yamls_if_necessary};
 use askama::Template;
 use askama_web::WebTemplate;
@@ -376,11 +376,12 @@ pub async fn switch_base<'a>(
 }
 
 #[get("/edit-room/<room_id>/delete")]
-#[tracing::instrument(skip(ctx, session))]
+#[tracing::instrument(skip(ctx, session, _changes))]
 pub async fn delete_room(
     ctx: &State<Context>,
     room_id: RoomId,
     session: LoggedInSession,
+    _changes: ChangesData,
 ) -> Result<Redirect> {
     let mut conn = ctx.db_pool.get().await?;
     let room = db::get_room(room_id, &mut conn).await?;
