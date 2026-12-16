@@ -184,10 +184,11 @@ async fn upload_yaml(
         return Err(anyhow::anyhow!("This room is closed, you're late").into());
     }
 
-    let documents = crate::yaml::parse_raw_yamls(&yaml_form.yamls)?;
+    let upload = crate::yaml::parse_uploaded_files(&yaml_form.yamls)?;
+    let bundle_ids = Vec::from_iter((0..yaml_form.yamls.len()).map(|_| BundleId::new_v4()));
     let games = crate::yaml::parse_and_validate_yamls_for_room(
         &room_record,
-        &documents,
+        &upload.documents,
         &mut session,
         yaml_validation_queue,
         index_manager,
@@ -222,19 +223,20 @@ async fn upload_yaml(
 
     conn.transaction::<(), Error, _>(|conn| {
         async move {
-            let bundle_id = BundleId::new_v4();
-
-            for YamlValidationResult {
-                ref game_name,
-                document,
-                parsed,
-                features,
-                apworlds,
-                error,
-                validation_status,
-                location_counts,
-                ..
-            } in games
+            for (
+                YamlValidationResult {
+                    ref game_name,
+                    document,
+                    parsed,
+                    features,
+                    apworlds,
+                    error,
+                    validation_status,
+                    location_counts,
+                    ..
+                },
+                file,
+            ) in games.into_iter().zip(&upload.file_of_document)
             {
                 let new_yaml = NewYaml {
                     id: YamlId::new_v4(),
@@ -247,7 +249,7 @@ async fn upload_yaml(
                     validation_status,
                     apworlds,
                     last_error: error,
-                    bundle_id,
+                    bundle_id: bundle_ids[*file],
                     password: None,
                     location_counts: location_counts.map(Json),
                 };

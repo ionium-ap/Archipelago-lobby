@@ -110,6 +110,30 @@ pub fn parse_raw_yamls(yamls: &[&str]) -> Result<Vec<(String, YamlFile)>> {
     Ok(documents)
 }
 
+/// The YAMLs of an upload, and which of its files each came from
+pub struct UploadedFiles {
+    pub documents: Vec<(String, YamlFile)>,
+    /// For each document, the index of its file, which is the bundle it belongs to
+    pub file_of_document: Vec<usize>,
+}
+
+/// Reads the files of an upload, each on its own. A file that holds several YAMLs is a bundle,
+/// and files uploaded together are not one.
+pub fn parse_uploaded_files(files: &[&str]) -> Result<UploadedFiles> {
+    let mut documents = Vec::new();
+    let mut file_of_document = Vec::new();
+    for (file, content) in files.iter().enumerate() {
+        let parsed = parse_raw_yamls(&[content])?;
+        file_of_document.extend(std::iter::repeat_n(file, parsed.len()));
+        documents.extend(parsed);
+    }
+
+    Ok(UploadedFiles {
+        documents,
+        file_of_document,
+    })
+}
+
 pub struct YamlValidationResult<'a> {
     pub game_name: String,
     pub document: &'a String,
@@ -123,6 +147,7 @@ pub struct YamlValidationResult<'a> {
     pub location_counts: Option<db::LocationCounts>,
 }
 
+/// One result for each document, in the order of the documents, or the first error
 #[tracing::instrument(skip_all)]
 pub async fn parse_and_validate_yamls_for_room<'a>(
     room: &Room,
@@ -1048,6 +1073,34 @@ name: Player2
 game: Super Metroid
 "#;
         assert!(parse_raw_yamls(&[valid_multiple]).is_ok());
+    }
+
+    #[test]
+    fn test_parse_uploaded_files_keeps_each_file_a_bundle_of_its_own() {
+        use crate::yaml::parse_uploaded_files;
+
+        let alone = "name: Player1\ngame: A Link to the Past\n";
+        let together = "name: Player2\ngame: Super Metroid\n---\nname: Player3\ngame: Clique\n";
+        let also_alone = "---\nname: Player4\ngame: APQuest\n---\n";
+        let upload = parse_uploaded_files(&[alone, together, also_alone]).unwrap();
+
+        let names = Vec::from_iter(
+            upload
+                .documents
+                .iter()
+                .map(|(_, parsed)| parsed.name.as_str()),
+        );
+        assert_eq!(names, ["Player1", "Player2", "Player3", "Player4"]);
+        assert_eq!(upload.file_of_document, [0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn test_parse_uploaded_files_refuses_the_upload_if_a_file_is_invalid() {
+        use crate::yaml::parse_uploaded_files;
+
+        let valid = "name: Player1\ngame: A Link to the Past\n";
+        let invalid = "name: Player2\n";
+        assert!(parse_uploaded_files(&[valid, invalid]).is_err());
     }
 
     #[test]
