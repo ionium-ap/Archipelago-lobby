@@ -1,5 +1,5 @@
 use crate::db::Room;
-use crate::error::{for_client, Result};
+use crate::error::{missing, refused, Result};
 use crate::{
     db::{self, ApVersion, NewRoomTemplate, RoomTemplate, RoomTemplateId},
     error::RedirectTo,
@@ -234,7 +234,7 @@ async fn edit_template<'a>(
     let template = db::get_room_template_by_id(tpl_id, &mut conn).await?;
     let is_my_template = template.settings.author_id == session.user_id();
     if !is_my_template && !template.global {
-        Err(for_client("You are not allowed to edit this template"))?;
+        Err(refused("You are not allowed to edit this template"))?;
     }
 
     // A template's manifest is about the worlds of the Archipelago version its rooms get.
@@ -375,7 +375,7 @@ pub async fn list_associated_rooms<'a>(
         tpl.global || session.0.is_admin || session.0.user_id == Some(tpl.settings.author_id);
 
     if !is_my_tpl {
-        return Err(for_client("Couldn't find the given template").into());
+        return Err(missing("Couldn't find the given template").into());
     }
 
     let current_page = page.unwrap_or(1);

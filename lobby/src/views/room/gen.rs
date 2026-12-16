@@ -31,7 +31,7 @@ use tokio::io::AsyncReadExt;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use wq::{JobId, JobStatus};
 
-use crate::error::{for_client, Result};
+use crate::error::{missing, refused, Result};
 use crate::utils::RenamedFile;
 use crate::{Context, LobbyConfig, TplContext};
 
@@ -57,7 +57,7 @@ async fn gen_room<'a>(
     let is_my_room = session.0.is_admin || session.user_id() == room.settings.author_id;
 
     if !is_my_room {
-        Err(for_client(
+        Err(refused(
             "Cannot access generation for a room that isn't yours",
         ))?
     }
@@ -94,13 +94,13 @@ async fn gen_room_status<'a>(
     let is_my_room = session.0.is_admin || session.user_id() == room.settings.author_id;
 
     if !is_my_room {
-        Err(for_client(
+        Err(refused(
             "Cannot view generation status for a room that isn't yours",
         ))?
     }
 
     let Some(current_gen) = db::get_generation_for_room(room_id, &mut conn).await? else {
-        Err(for_client(
+        Err(missing(
             "Cannot get generation info, there's none in progress",
         ))?
     };
@@ -236,18 +236,18 @@ async fn gen_room_logs<'a>(
     let is_my_room = session.0.is_admin || session.user_id() == room.settings.author_id;
 
     if !is_my_room {
-        Err(for_client(
+        Err(refused(
             "Cannot view logs for a generation that's not yours",
         ))?
     }
 
     let Some(gen) = db::get_generation_for_room(room_id, &mut conn).await? else {
-        Err(for_client("There's no generation running for this room"))?
+        Err(missing("There's no generation running for this room"))?
     };
 
     let generation_info = get_generation_info(gen.job_id, &generation_out_dir.inner().0)?;
     let Some(output_path) = generation_info.log_file else {
-        Err(for_client("There's no output for this room"))?
+        Err(missing("There's no output for this room"))?
     };
 
     let complete_out_path = generation_out_dir
@@ -277,13 +277,13 @@ async fn gen_room_logs_stream<'a>(
     let is_my_room = session.0.is_admin || session.user_id() == room.settings.author_id;
 
     if !is_my_room {
-        Err(for_client(
+        Err(refused(
             "Cannot view logs for a generation that's not yours",
         ))?
     }
 
     let Some(gen) = db::get_generation_for_room(room_id, &mut conn).await? else {
-        Err(for_client("There's no generation running for this room"))?
+        Err(missing("There's no generation running for this room"))?
     };
 
     Ok(ByteStream! {
@@ -348,18 +348,18 @@ async fn gen_room_output<'a>(
     let is_my_room = session.0.is_admin || session.user_id() == room.settings.author_id;
 
     if !is_my_room {
-        Err(for_client(
+        Err(refused(
             "Cannot get output for a generation that's not yours",
         ))?
     }
 
     let Some(gen) = db::get_generation_for_room(room_id, &mut conn).await? else {
-        Err(for_client("There's no generation running for this room"))?
+        Err(missing("There's no generation running for this room"))?
     };
 
     let generation_info = get_generation_info(gen.job_id, &generation_out_dir.inner().0)?;
     let Some(output_path) = generation_info.output_file else {
-        Err(for_client("There's no output for this room"))?
+        Err(missing("There's no output for this room"))?
     };
 
     let complete_out_path = generation_out_dir

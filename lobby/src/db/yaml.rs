@@ -10,7 +10,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{BundleId, Json, Room, RoomId, YamlId};
-use crate::error::{for_client, Error, Result, WithContext};
+use crate::error::{missing, Error, Result, WithContext};
 use crate::extractor::YamlFeatures;
 use crate::schema::{discord_users, rooms, yamls};
 
@@ -253,7 +253,7 @@ pub async fn get_bundle_by_id(
         .await?;
 
     if yamls_in_bundle.is_empty() {
-        return Err(for_client("This YAML bundle does not exist").into());
+        return Err(missing("This YAML bundle does not exist").into());
     }
 
     Ok(YamlBundle {

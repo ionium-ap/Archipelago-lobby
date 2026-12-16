@@ -1,7 +1,9 @@
 use super::utils::{base_options, BaseOption};
 use crate::{
     db::get_username,
-    error::{for_client, ApiError, ApiResult, RedirectTo, Result, WithStatus},
+    error::{
+        for_client, missing, unavailable, ApiError, ApiResult, RedirectTo, Result, WithStatus,
+    },
     index_manager::IndexManager,
     jobs::OptionsDef,
     session::Session,
@@ -725,19 +727,19 @@ pub(crate) async fn get_options_def(
         .await?
     else {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job timed out");
-        Err(for_client(
+        Err(unavailable(
             "The option definitions could not get fetched, try again in a bit",
         ))?
     };
     if matches!(status, JobStatus::InternalError) {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job returned internal error");
-        Err(for_client(
+        Err(unavailable(
             "There was an unexpected error while generating option definitions, try again.",
         ))?
     }
     if matches!(status, JobStatus::Failure) {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job failed");
-        Err(for_client(
+        Err(unavailable(
             "Generating option definitions failed, try again.",
         ))?
     }
@@ -831,7 +833,7 @@ async fn options_gen_api<'a>(
     let base = requested_base(index_manager, base).await?;
     let index = index_manager.index_for(&base).await?;
     let Some(apworld) = index.worlds.get(apworld_name) else {
-        Err(for_client("Unknown apworld"))?
+        Err(missing("Unknown apworld"))?
     };
     let mut apworlds: Vec<(String, String)> = index
         .worlds
@@ -846,7 +848,7 @@ async fn options_gen_api<'a>(
         .rev()
         .collect();
     if !versions.contains(&version.to_string()) {
-        Err(for_client("Unknown version for this apworld"))?
+        Err(missing("Unknown version for this apworld"))?
     }
     let display_name = apworld.display_name.clone();
     drop(index);
@@ -916,7 +918,7 @@ async fn options_apworld_versions<'a>(
         let wanted_base = requested_base(index_manager, base).await?;
         let index = index_manager.index_for(&wanted_base).await?;
         let Some(apworld) = index.worlds.get(apworld_name) else {
-            Err(for_client("Unknown apworld"))?
+            Err(missing("Unknown apworld"))?
         };
         apworld
             .versions

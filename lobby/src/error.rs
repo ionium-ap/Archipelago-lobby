@@ -31,12 +31,14 @@ where
 }
 
 impl ApiError {
-    /// An error that reached the client through `?`, without a status from the route: a 404
-    /// for something that isn't there, so the client doesn't retry it, and a 500 otherwise
+    /// An error that reached the client through `?`, without a status from the route: the
+    /// status of a [`ForClient`] message, a 404 for something that isn't there, so the client
+    /// doesn't retry it, and a 500 otherwise
     fn without_status(error: anyhow::Error) -> Self {
         let status = match cause_of(&error) {
+            Cause::Request(status) => status,
             Cause::NotFound => Status::NotFound,
-            Cause::Request | Cause::Internal => Status::InternalServerError,
+            Cause::Internal => Status::InternalServerError,
         };
         Self { error, status }
     }
@@ -110,38 +112,72 @@ impl<'r> FromRequest<'r> for &'r RedirectTo {
 /// What a client is told when the lobby itself failed. The details are only logged.
 const INTERNAL_ERROR_MESSAGE: &str = "The lobby ran into a problem: try again later";
 
-/// A message for whoever sent the request, such as why it was refused. Build one with
-/// [`for_client`]. Which messages need it depends on how the route answers:
+/// A message for whoever sent the request, such as why it was refused, and the status it is
+/// sent with. Build one with [`for_client`] for a request that can't work as it was sent (400),
+/// [`refused`] for one the user isn't allowed to make (403), [`missing`] for something that
+/// isn't there (404) and [`unavailable`] for one to try again later (503). A tool goes by the
+/// status: it retries a 5xx, and not the others.
+///
+/// Which messages need it depends on how the route answers:
 ///
 /// - A route that returns [`Error`] shows a browser every message, on the page it redirects
 ///   to. A tool is only shown these, or one about a record or file that isn't there: anything
 ///   else is answered as a failure of the lobby, and only logged. A tool can only send GET
 ///   requests, so on these routes only the messages of the GET routes need it.
 /// - A route that returns [`ApiError`] shows any message sent with a status below 500, to
-///   whoever asked. With a 5xx, whether the route set it or `?` did, only these and a message
-///   about something that isn't there are shown, to browsers as much as tools. On these
-///   routes, a message meant for the user and sent with a 5xx needs it, whatever the method.
+///   whoever asked. Through `?`, a message marked here is sent with its own status. With a
+///   5xx, whether the route set it or `?` did, only these and a message about something that
+///   isn't there are shown, to browsers as much as tools. On these routes, a message meant for
+///   the user that reaches it through `?`, or is sent with a 5xx, needs it, whatever the method.
+///
+/// A status the route sets with [`WithStatus::status`] wins over the one marked here.
 #[derive(Debug)]
-pub struct ForClient(String);
+pub struct ForClient {
+    message: String,
+    status: Status,
+}
 
 impl std::fmt::Display for ForClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for ForClient {}
 
-/// An error with a message for whoever sent the request, see [`ForClient`]
+fn with_status(status: Status, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ForClient {
+        message: message.into(),
+        status,
+    })
+}
+
+/// A request that can't work as it was sent, such as one with a value that isn't valid: a 400
+/// with this message, see [`ForClient`]
 pub fn for_client(message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(ForClient(message.into()))
+    with_status(Status::BadRequest, message)
+}
+
+/// A request the user isn't allowed to make: a 403 with this message, see [`ForClient`]
+pub fn refused(message: impl Into<String>) -> anyhow::Error {
+    with_status(Status::Forbidden, message)
+}
+
+/// A request for something that isn't there: a 404 with this message, see [`ForClient`]
+pub fn missing(message: impl Into<String>) -> anyhow::Error {
+    with_status(Status::NotFound, message)
+}
+
+/// A request that may work if tried again later: a 503 with this message, see [`ForClient`]
+pub fn unavailable(message: impl Into<String>) -> anyhow::Error {
+    with_status(Status::ServiceUnavailable, message)
 }
 
 /// Where an error comes from, told by the types in its chain of causes
 #[derive(Debug, PartialEq)]
 enum Cause {
-    /// A message for whoever sent the request, see [`ForClient`]
-    Request,
+    /// A message for whoever sent the request, with its status, see [`ForClient`]
+    Request(Status),
     /// A record the database doesn't have, or a file that isn't there
     NotFound,
     /// Anything else: a failure of the lobby or of what it runs on, such as the database. The
@@ -164,8 +200,8 @@ fn cause_of(error: &anyhow::Error) -> Cause {
             }
             return Cause::Internal;
         }
-        if cause.is::<ForClient>() {
-            return Cause::Request;
+        if let Some(message) = cause.downcast_ref::<ForClient>() {
+            return Cause::Request(message.status);
         }
     }
     Cause::Internal
@@ -175,7 +211,7 @@ impl Error {
     /// The status and message a tool gets for this error, see [`Cause`]
     fn for_tool(&self) -> (Status, String) {
         match cause_of(&self.0) {
-            Cause::Request => (Status::BadRequest, self.0.to_string()),
+            Cause::Request(status) => (status, self.0.to_string()),
             Cause::NotFound => (Status::NotFound, self.0.to_string()),
             Cause::Internal => (Status::InternalServerError, INTERNAL_ERROR_MESSAGE.into()),
         }
@@ -317,6 +353,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_gets_the_status_marked_on_the_message() {
+        let not_yours: Result<()> = Err(refused("This room isn't yours").into());
+        assert_eq!(
+            for_tool(not_yours),
+            (Status::Forbidden, "This room isn't yours".into())
+        );
+
+        let no_output: Result<()> = Err(missing("There's no output for this room").into());
+        assert_eq!(
+            for_tool(no_output),
+            (Status::NotFound, "There's no output for this room".into())
+        );
+
+        // Told to try again, with the message rather than the one for a failure of the lobby
+        let busy: Result<()> = Err(unavailable("Try again in a bit").into());
+        assert_eq!(
+            for_tool(busy),
+            (Status::ServiceUnavailable, "Try again in a bit".into())
+        );
+    }
+
+    #[test]
     fn a_missing_record_is_not_found() {
         let missing: Result<()> = Err(diesel::result::Error::NotFound.into());
         assert_eq!(for_tool(missing).0, Status::NotFound);
@@ -380,22 +438,32 @@ mod tests {
             Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
         assert_eq!(api_status(missing_file), Status::NotFound);
 
-        let missing: Result<()> = Err(diesel::result::Error::NotFound.into());
-        let missing: ApiResult<()> = missing.map_err(ApiError::from);
-        assert_eq!(api_status(missing), Status::NotFound);
+        let not_found: Result<()> = Err(diesel::result::Error::NotFound.into());
+        let not_found: ApiResult<()> = not_found.map_err(ApiError::from);
+        assert_eq!(api_status(not_found), Status::NotFound);
 
         let database: ApiResult<()> = Err(diesel::result::Error::BrokenTransactionManager.into());
         assert_eq!(api_status(database), Status::InternalServerError);
 
-        let refused: ApiResult<()> = Err(for_client("There's no output for this room").into());
-        assert_eq!(api_status(refused), Status::InternalServerError);
+        // A message for the client is sent with its own status, not as a 500 a tool would retry
+        let invalid: ApiResult<()> = Err(for_client("The passed version isn't valid").into());
+        assert_eq!(api_status(invalid), Status::BadRequest);
+        let not_yours: ApiResult<()> =
+            Err(refused("Cannot get output for a generation that's not yours").into());
+        assert_eq!(api_status(not_yours), Status::Forbidden);
+        let no_output: ApiResult<()> = Err(missing("There's no output for this room").into());
+        assert_eq!(api_status(no_output), Status::NotFound);
+        let busy: ApiResult<()> = Err(unavailable("Try again in a bit").into());
+        assert_eq!(api_status(busy), Status::ServiceUnavailable);
 
         // A status the route chose wins over the cause
-        let missing: Result<()> = Err(diesel::result::Error::NotFound.into());
+        let not_found: Result<()> = Err(diesel::result::Error::NotFound.into());
         assert_eq!(
-            api_status(missing.status(Status::BadRequest)),
+            api_status(not_found.status(Status::BadRequest)),
             Status::BadRequest
         );
+        let no_output: Result<()> = Err(missing("There's no output for this room").into());
+        assert_eq!(api_status(no_output.status(Status::Gone)), Status::Gone);
     }
 
     #[test]
@@ -439,8 +507,13 @@ mod tests {
             "Invalid request: expected a map"
         );
 
-        // A 500 with a message marked for the client
-        let refused: ApiResult<()> = Err(for_client("The generation has no output").into());
-        assert_eq!(api_message(refused), "The generation has no output");
+        // A 5xx with a message marked for the client, through `?` or with the route's status
+        let busy: ApiResult<()> = Err(unavailable("Try again in a bit").into());
+        assert_eq!(api_message(busy), "Try again in a bit");
+        let busy: Result<()> = Err(for_client("Try again in a bit").into());
+        assert_eq!(
+            api_message(busy.status(Status::ServiceUnavailable)),
+            "Try again in a bit"
+        );
     }
 }

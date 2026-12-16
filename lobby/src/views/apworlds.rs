@@ -18,7 +18,7 @@ use rocket::State;
 use semver::Version;
 use std::collections::BTreeMap;
 
-use crate::error::{for_client, RedirectTo, Result};
+use crate::error::{for_client, missing, RedirectTo, Result};
 use crate::index_manager::IndexManager;
 use crate::session::{AdminSession, ChangesData, LoggedInSession};
 use crate::utils::{RenamedFile, ZipFile};
@@ -108,14 +108,14 @@ async fn download_world<'a>(
     let world = index
         .worlds
         .get(world_name)
-        .ok_or_else(|| for_client("This APworld doesn't seem to exist"))?;
+        .ok_or_else(|| missing("This APworld doesn't seem to exist"))?;
 
     let version = semver::Version::parse(version)
         .map_err(|_| for_client("The passed version isn't valid"))?;
 
     let _origin = world
         .get_version(&version)
-        .ok_or_else(|| for_client("The specified version doesn't exist for this apworld"))?;
+        .ok_or_else(|| missing("The specified version doesn't exist for this apworld"))?;
 
     let apworld_path = index_manager
         .apworlds_path

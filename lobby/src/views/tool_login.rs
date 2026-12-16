@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::config::DiscordConfig;
-use crate::error::{for_client, ApiResult, Result};
+use crate::error::{for_client, refused, ApiResult, Result};
 use crate::session::{is_banned, LoggedInSession, Session};
 use crate::{Context, LobbyConfig, TplContext};
 
@@ -553,7 +553,7 @@ struct MeResponse {
 #[tracing::instrument(skip_all)]
 async fn me(session: LoggedInSession, ctx: &State<Context>) -> Result<Json<MeResponse>> {
     let Some(user_id) = session.0.user_id else {
-        Err(for_client("Not logged in as a Discord user"))?
+        Err(refused("Not logged in as a Discord user"))?
     };
 
     let mut conn = ctx.db_pool.get().await?;

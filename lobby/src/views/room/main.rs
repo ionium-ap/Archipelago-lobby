@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Write};
 
 use crate::db::{self, BundleId, Json, NewYaml, Room, RoomId, YamlId, YamlWithoutContent};
-use crate::error::{for_client, Error, RedirectTo, Result, WithContext};
+use crate::error::{missing, Error, RedirectTo, Result, WithContext};
 use crate::generation::get_generation_info;
 use crate::index_manager::IndexManager;
 use crate::jobs::{GenerationOutDir, YamlValidationQueue};
@@ -535,17 +535,17 @@ pub async fn download_patch<'a>(
     let mut conn = ctx.db_pool.get().await?;
 
     let Some(generation) = db::get_generation_for_room(room_id, &mut conn).await? else {
-        Err(for_client("No generation found for this room"))?
+        Err(missing("No generation found for this room"))?
     };
 
     let generation_info = get_generation_info(generation.job_id, &gen_output_dir.0)?;
     let Some(generation_file) = generation_info.output_file else {
-        Err(for_client("Generation doesn't have a valid output file"))?
+        Err(missing("Generation doesn't have a valid output file"))?
     };
 
     let yaml = db::get_yaml_in_room(room_id, yaml_id, &mut conn).await?;
     let Some(patch_path) = yaml.patch.clone() else {
-        Err(for_client(
+        Err(missing(
             "This YAML doesn't have a patch file associated with it",
         ))?
     };
