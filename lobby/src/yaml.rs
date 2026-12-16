@@ -354,7 +354,7 @@ pub(crate) async fn validate_yaml(
     else {
         tracing::error!(%job_id, "YAML validation job timed out");
         yaml_validation_queue.cancel_job(job_id).await?;
-        Err(anyhow!("Timed out while validating this YAML. Either generation is very slow or the service is overloaded. Try again a bit later."))?
+        Err(crate::error::unavailable("Timed out while validating this YAML. Either generation is very slow or the service is overloaded. Try again a bit later."))?
     };
 
     if matches!(status, JobStatus::InternalError) {

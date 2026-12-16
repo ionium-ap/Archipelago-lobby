@@ -336,7 +336,18 @@ pub static EXTRACTORS: Lazy<HashMap<&'static str, Box<dyn FeatureExtractor + Sen
         extractors
     });
 
+/// The features of a YAML. It fails only on the YAML itself, so its error is a message for
+/// whoever sent it, see [`crate::error::ForClient`]
 pub fn extract_features(index: &Index, parsed: &YamlFile, raw_yaml: &str) -> Result<YamlFeatures> {
+    extract_features_from_document(index, parsed, raw_yaml)
+        .map_err(|error| crate::error::for_client(error.0.to_string()).into())
+}
+
+fn extract_features_from_document(
+    index: &Index,
+    parsed: &YamlFile,
+    raw_yaml: &str,
+) -> Result<YamlFeatures> {
     let docs = Value::load_from_str(raw_yaml)?;
     let yaml = docs
         .into_iter()

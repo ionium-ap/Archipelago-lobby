@@ -767,11 +767,7 @@ pub(crate) async fn edit_yaml(
             index_manager,
             yaml_validation_queue,
         )
-        .await
-        .map_err(|e| ApiError {
-            error: e.0,
-            status: Status::InternalServerError,
-        })?;
+        .await?;
 
         let (apworlds, validation_status, last_error, location_counts) = match validation_result {
             YamlValidationJobResult::Success(apworlds, location_counts) => (
