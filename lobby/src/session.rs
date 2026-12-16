@@ -308,9 +308,11 @@ impl Session {
     }
 
     /// Why a tool's token can't make this request, if it can't. A token that doesn't work is
-    /// refused on every route, even one open to anyone: answered as a visitor instead, the tool
-    /// would never learn it has to log in again. It is checked before the method, so that the
-    /// tool is told to log in again rather than that it can only read.
+    /// refused on every route that takes a [`Session`], [`LoggedInSession`] or
+    /// [`AdminSession`], even one open to anyone: answered as a visitor instead, the tool would
+    /// never learn it has to log in again. A route that takes none of them doesn't look at the
+    /// token, and answers the request as it would a visitor's. It is checked before the method,
+    /// so that the tool is told to log in again rather than that it can only read.
     fn token_refusal<T>(&self, method: Method) -> Option<Outcome<T, crate::error::Error>> {
         if !self.api_token {
             return None;
