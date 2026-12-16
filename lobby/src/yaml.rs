@@ -581,7 +581,9 @@ pub fn long_name_warnings(name: &str, document: &str) -> Vec<String> {
         .unwrap_or_default();
 
     let mut warnings = Vec::new();
-    for candidate in std::iter::once(name).chain(triggered.iter().map(String::as_str)) {
+    // The triggered names start with `name` itself, the name when no trigger fires
+    let triggered = triggered.iter().map(String::as_str).filter(|t| *t != name);
+    for candidate in std::iter::once(name).chain(triggered) {
         let expanded = expand_player_name(candidate, &mut Counter::new());
         let cut = cut_to_archipelagos_length(&expanded);
         if cut == expanded.trim() {
@@ -1308,12 +1310,17 @@ mod tests {
     fn test_long_name_warnings_for_a_name_archipelago_cuts() {
         use crate::yaml::long_name_warnings;
 
-        let document = "name: x\ngame: Clique\nClique: {}\n";
-        assert!(long_name_warnings("Sixteen Letters!", document).is_empty());
+        // As the upload gives it: the name, and the YAML it's from
+        let warnings_for = |name: &str| {
+            let document = format!("name: \"{name}\"\ngame: Clique\nClique: {{}}\n");
+            long_name_warnings(name, &document)
+        };
+        assert!(warnings_for("Sixteen Letters!").is_empty());
         // 16 once `{number}` is filled in
-        assert!(long_name_warnings("Fifteen Letters{number}", document).is_empty());
+        assert!(warnings_for("Fifteen Letters{number}").is_empty());
 
-        let warnings = long_name_warnings("Seventeen letters", document);
+        // Once, though the name is in the YAML as well
+        let warnings = warnings_for("Seventeen letters");
         assert_eq!(
             warnings,
             [
