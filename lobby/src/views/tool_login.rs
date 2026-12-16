@@ -13,9 +13,10 @@
 //! 3. The tool exchanges the code at `POST /auth/tool/token`, with its `client_id`,
 //!    `redirect_uri` and `code_verifier`, for an access token.
 //!
-//! Tools aren't registered: any `client_id` is accepted, but only a loopback `redirect_uri`, so a
-//! code only ever goes back to the computer the user is on. The access token (see
-//! `db::api_token`) is sent as `Authorization: Bearer` (RFC 6750). It can only read, and stops
+//! Tools aren't registered: any `client_id` is accepted, but only a `redirect_uri` on a loopback
+//! IP, such as `127.0.0.1` or `[::1]` and not `localhost`, so a code only ever goes back to the
+//! computer the user is on. The access token (see `db::api_token`) is sent as
+//! `Authorization: Bearer` (RFC 6750). It can only read, and stops
 //! working once it hasn't been used for 90 days. The tool revokes it at `POST /auth/tool/revoke`
 //! (RFC 7009) when the user logs out, and the user can revoke it on `/auth/tokens`.
 //! `GET /auth/tool/me` tells a tool who it's logged in as.
@@ -98,16 +99,17 @@ fn is_valid_name(name: &str) -> bool {
 }
 
 /// A redirect URI on a loopback address, as RFC 8252 section 7.3 has native apps use. Any port is
-/// allowed, since the tool picks a free one when it starts listening.
+/// allowed, since the tool picks a free one when it starts listening. Only a loopback IP is,
+/// not `localhost`: a name can resolve to an address that isn't the user's computer, and
+/// section 8.3 advises against it.
 fn loopback_redirect_uri(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
     let host = url.host_str()?;
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+    let loopback = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
     let ok = url.scheme() == "http"
         && loopback
         && url.username().is_empty()
@@ -643,7 +645,6 @@ mod tests {
             "http://127.0.0.1/",
             "http://127.0.0.2:5000/x?keep=1",
             "http://[::1]:49152/callback",
-            "http://localhost:49152/callback",
         ] {
             assert!(
                 with(|p| p.redirect_uri = Some(ok.into()))
@@ -656,6 +657,8 @@ mod tests {
             "https://127.0.0.1:49152/callback",
             "http://example.com/callback",
             "http://127.0.0.1.example.com/callback",
+            "http://localhost:49152/callback",
+            "http://LOCALHOST:49152/callback",
             "http://localhost.example.com/callback",
             "http://user@127.0.0.1:49152/callback",
             "http://127.0.0.1:49152/callback#fragment",
