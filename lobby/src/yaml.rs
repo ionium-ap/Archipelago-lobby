@@ -12,8 +12,6 @@ use counter::Counter;
 use diesel_async::scoped_futures::ScopedFutureExt;
 use diesel_async::{AsyncConnection, AsyncPgConnection};
 use itertools::Itertools;
-use once_cell::sync::Lazy;
-use regex::Regex;
 
 use rocket::State;
 use semver::Version;
@@ -284,30 +282,18 @@ fn validate_player_name<'a>(
         ))));
     }
 
-    if original_player_name.contains('{') || original_player_name.contains('}') {
-        static RE_NAME_CURLY_BRACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"\{(.*?)\}").unwrap());
-        let allowed_in_curly_braces: HashSet<&str> =
-            HashSet::from(["{PLAYER}", "{player}", "{NUMBER}", "{number}"]);
-
-        let curly_matches: Vec<_> = RE_NAME_CURLY_BRACES
-            .find_iter(original_player_name)
-            .collect();
-
-        let mut temp_name = original_player_name.clone();
-        for m in &curly_matches {
-            if !allowed_in_curly_braces.contains(m.as_str()) {
-                return Err(Error(anyhow::anyhow!(format!("Your YAML contains an invalid name: {}. Archipelago doesn't allow having anything in curly braces within a name other than player/PLAYER/number/NUMBER. Found {}", original_player_name, m.as_str()))));
-            }
-            temp_name = temp_name.replace(m.as_str(), "");
-        }
-
-        // If there are still { or } characters left, they're unmatched
-        if temp_name.contains('{') || temp_name.contains('}') {
-            return Err(Error(anyhow::anyhow!(format!(
-                "Your YAML contains an invalid name: {}. Names cannot contain unmatched curly braces.",
-                original_player_name
-            ))));
-        }
+    if let Err(e) = parse_player_name(original_player_name) {
+        let problem = match e {
+            NameError::UnknownField(field) => format!(
+                "The only things a name can have in curly braces are player, PLAYER, number \
+                 and NUMBER. Found {field}"
+            ),
+            NameError::UnpairedBrace => "It has a curly brace that isn't part of a pair".into(),
+        };
+        return Err(Error(anyhow::anyhow!(
+            "Your YAML contains an invalid name: {original_player_name}. {problem}. To have a \
+             curly brace in the name itself, double it: {{{{ or }}}}"
+        )));
     }
 
     let player_name = get_ap_player_name(original_player_name, player_counter);
@@ -432,6 +418,94 @@ pub(crate) async fn validate_yaml(
     ))
 }
 
+/// A piece of a player name, as Archipelago reads it
+#[derive(Debug, PartialEq)]
+enum NamePart {
+    Text(String),
+    /// `{number}`: how many players have this name so far, this one included
+    Number,
+    /// `{NUMBER}`: the same, but nothing for the first one
+    NumberAfterFirst,
+    /// `{player}`: the player's slot
+    Player,
+    /// `{PLAYER}`: the same, but nothing for slot 1
+    PlayerAfterFirst,
+}
+
+#[derive(Debug, PartialEq)]
+enum NameError {
+    /// Curly braces around something other than a known field, braces included
+    UnknownField(String),
+    /// A `{` that is never closed, or a `}` that closes nothing
+    UnpairedBrace,
+}
+
+/// Reads a player name the way Archipelago's `handle_name` does. `%number%` and `%player%`
+/// stand for `{number}` and `{player}`, and `%%` for `%`. Then the name is a Python format
+/// string, where `{{` and `}}` are a brace itself. Archipelago keeps a field it doesn't know
+/// as it was written, but the lobby refuses one, as more likely a mistake than meant.
+fn parse_player_name(name: &str) -> std::result::Result<Vec<NamePart>, NameError> {
+    let name = name
+        .split("%%")
+        .map(|piece| {
+            piece
+                .replace("%number%", "{number}")
+                .replace("%player%", "{player}")
+        })
+        .join("%");
+
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' if chars.peek() == Some(&c) => {
+                chars.next();
+                text.push(c);
+            }
+            '}' => return Err(NameError::UnpairedBrace),
+            '{' => {
+                // A field ends at the brace that closes it, braces inside it counted, the way
+                // Python finds its end
+                let mut field = String::new();
+                let mut depth = 1;
+                loop {
+                    let Some(c) = chars.next() else {
+                        return Err(NameError::UnpairedBrace);
+                    };
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    field.push(c);
+                }
+
+                let part = match field.as_str() {
+                    "number" => NamePart::Number,
+                    "NUMBER" => NamePart::NumberAfterFirst,
+                    "player" => NamePart::Player,
+                    "PLAYER" => NamePart::PlayerAfterFirst,
+                    _ => return Err(NameError::UnknownField(format!("{{{field}}}"))),
+                };
+                if !text.is_empty() {
+                    parts.push(NamePart::Text(std::mem::take(&mut text)));
+                }
+                parts.push(part);
+            }
+            c => text.push(c),
+        }
+    }
+    if !text.is_empty() {
+        parts.push(NamePart::Text(text));
+    }
+
+    Ok(parts)
+}
+
 pub fn get_ap_player_name<'a>(
     original_name: &'a str,
     player_counter: &'a mut Counter<String>,
@@ -442,26 +516,20 @@ pub fn get_ap_player_name<'a>(
     let number = player_counter[&lowercase_name];
     let player = player_counter.total::<usize>();
 
-    #[allow(clippy::literal_string_with_formatting_args)]
-    let new_name = original_name
-        .replace("{number}", &format!("{number}"))
-        .replace(
-            "{NUMBER}",
-            &(if number > 1 {
-                format!("{number}")
-            } else {
-                "".to_string()
-            }),
-        )
-        .replace("{player}", &format!("{player}"))
-        .replace(
-            "{PLAYER}",
-            &(if player > 1 {
-                format!("{player}")
-            } else {
-                "".to_string()
-            }),
-        );
+    // A name the lobby would refuse now, from before it did, is kept as it is
+    let parts = parse_player_name(original_name)
+        .unwrap_or_else(|_| vec![NamePart::Text(original_name.to_owned())]);
+    let mut new_name = String::new();
+    for part in parts {
+        match part {
+            NamePart::Text(text) => new_name.push_str(&text),
+            NamePart::Number => new_name.push_str(&number.to_string()),
+            NamePart::NumberAfterFirst if number > 1 => new_name.push_str(&number.to_string()),
+            NamePart::Player => new_name.push_str(&player.to_string()),
+            NamePart::PlayerAfterFirst if player > 1 => new_name.push_str(&player.to_string()),
+            NamePart::NumberAfterFirst | NamePart::PlayerAfterFirst => {}
+        }
+    }
 
     let new_name = new_name.trim_start();
 
@@ -1025,6 +1093,113 @@ mod tests {
         .is_err());
         assert!(validate_player_name(
             &"player{Number}".to_string(),
+            &players_in_room,
+            &mut player_counter
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_validate_player_name_doubled_braces_are_braces() {
+        use crate::yaml::validate_player_name;
+        use counter::Counter;
+        use std::collections::HashSet;
+
+        let players_in_room = HashSet::new();
+        let validate = |name: &str| {
+            validate_player_name(&name.to_string(), &players_in_room, &mut Counter::new())
+        };
+
+        assert_eq!(validate("ploki{{player}}").unwrap(), "ploki{player}");
+        assert_eq!(validate("ploki{{maxima}}").unwrap(), "ploki{maxima}");
+        assert_eq!(
+            validate("ploki{player}{{player}}").unwrap(),
+            "ploki1{player}"
+        );
+        assert_eq!(validate("{{{player}}}").unwrap(), "{1}");
+        assert_eq!(validate("a{{").unwrap(), "a{");
+        assert_eq!(validate("a}}b").unwrap(), "a}b");
+
+        // `{{` is a brace, and the `}` after it closes nothing
+        assert!(validate("ploki{{player}").is_err());
+        assert!(validate("ploki{player}}").is_err());
+        assert!(validate("ploki{{{maxima}}}").is_err());
+    }
+
+    #[test]
+    fn test_validate_player_name_says_how_to_write_a_brace() {
+        use crate::yaml::validate_player_name;
+        use counter::Counter;
+        use std::collections::HashSet;
+
+        let error = validate_player_name(
+            &"ploki{maxima}".to_string(),
+            &HashSet::new(),
+            &mut Counter::new(),
+        )
+        .unwrap_err()
+        .0
+        .to_string();
+        assert!(error.contains("Found {maxima}"), "{error}");
+        assert!(error.contains("double it: {{ or }}"), "{error}");
+    }
+
+    #[test]
+    fn test_ap_name_with_percent_signs() {
+        let mut counter = Counter::new();
+        assert_eq!(get_ap_player_name("foo%number%", &mut counter), "foo1");
+        assert_eq!(get_ap_player_name("foo%number%", &mut counter), "foo2");
+        assert_eq!(get_ap_player_name("bar%player%", &mut counter), "bar3");
+        assert_eq!(get_ap_player_name("100%%", &mut counter), "100%");
+        assert_eq!(get_ap_player_name("a%%number%%", &mut counter), "a%number%");
+    }
+
+    /// What Archipelago's `handle_name` gives for each, checked against it
+    #[test]
+    fn test_ap_name_percent_signs_are_not_every_field() {
+        let mut counter = Counter::new();
+        // Only `{number}` and `{player}` have a spelling with percent signs, in lowercase
+        assert_eq!(get_ap_player_name("a%NUMBER%", &mut counter), "a%NUMBER%");
+        assert_eq!(get_ap_player_name("a%PLAYER%", &mut counter), "a%PLAYER%");
+        assert_eq!(get_ap_player_name("a%Number%", &mut counter), "a%Number%");
+        // `%%` is a percent sign, read before the fields
+        assert_eq!(get_ap_player_name("a%%player%", &mut counter), "a%player%");
+        assert_eq!(get_ap_player_name("a%player%%", &mut counter), "a%player%");
+        // `{%number%}` becomes `{{number}}`, which is the text `{number}`
+        assert_eq!(get_ap_player_name("a{%number%}", &mut counter), "a{number}");
+    }
+
+    #[test]
+    fn test_validate_player_name_takes_a_field_spelled_with_percent_signs_in_braces() {
+        use crate::yaml::validate_player_name;
+        use std::collections::HashSet;
+
+        let name = validate_player_name(
+            &"a{%number%}".to_string(),
+            &HashSet::new(),
+            &mut Counter::new(),
+        );
+        assert_eq!(name.unwrap(), "a{number}");
+    }
+
+    #[test]
+    fn test_ap_name_doubled_braces_are_not_numbered() {
+        use crate::yaml::validate_player_name;
+        use std::collections::HashSet;
+
+        let mut players_in_room = HashSet::new();
+        let mut player_counter = Counter::new();
+        let name = validate_player_name(
+            &"p{{number}}".to_string(),
+            &players_in_room,
+            &mut player_counter,
+        )
+        .unwrap();
+        assert_eq!(name, "p{number}");
+        players_in_room.insert(name.to_lowercase());
+
+        assert!(validate_player_name(
+            &"p{{number}}".to_string(),
             &players_in_room,
             &mut player_counter
         )
