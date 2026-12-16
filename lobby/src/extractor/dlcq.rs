@@ -20,6 +20,8 @@ impl FeatureExtractor for DlcQuest {
                     "coinbundlequantity",
                     5,
                     50,
+                    // A range, whose `random` the transform reads
+                    &[],
                     coin_value_to_u64,
                 )?;
 

@@ -129,12 +129,16 @@ impl<'a> Extractor<'a> {
         get_option_probability(option, is_true_callback)
     }
 
+    /// Registers the feature with the chance of the option being outside of `min..=max`.
+    /// `random` is what `random` can roll for a choice, each value as likely, which is how
+    /// Archipelago rolls it. Leave it empty when `transform` reads `random` itself.
     pub fn register_ranged_feature(
         &mut self,
         feature: YamlFeature,
         path: &str,
         min: u64,
         max: u64,
+        random: &[u64],
         transform: fn(&Value) -> Result<u64>,
     ) -> Result<()> {
         let Some((_, game_yaml, _)) = self.current_game else {
@@ -145,10 +149,10 @@ impl<'a> Extractor<'a> {
             return Ok(());
         };
 
-        let map = get_option_map::<u64>(option, transform)?;
+        let map = get_option_map::<u64>(option, random, transform)?;
 
-        let total: u32 = map.values().sum();
-        let probability: u32 = map
+        let total: u64 = map.values().sum();
+        let probability: u64 = map
             .iter()
             .filter_map(|(option, probability)| {
                 if *option < min || *option > max {
@@ -229,12 +233,36 @@ impl<'a> Extractor<'a> {
     }
 }
 
-fn get_option_map<K: for<'a> Deserialize<'a> + std::hash::Hash + Eq>(
+/// The weight of each value of an option. `random`, alone or weighted, is spread evenly over
+/// the values in `random`, when there are some. So that it's spread without remainder, every
+/// weight is multiplied by how many values there are.
+fn get_option_map<K: std::hash::Hash + Eq + Clone>(
     option: &Value,
+    random: &[K],
     transform: fn(&Value) -> Result<K>,
-) -> Result<HashMap<K, u32>> {
+) -> Result<HashMap<K, u64>> {
+    // Archipelago reads `random` in any case
+    let is_random = |value: &Value| {
+        !random.is_empty()
+            && value
+                .as_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case("random"))
+    };
+    let scale = random.len().max(1) as u64;
+    let spread = |weights: &mut HashMap<K, u64>, weight: u64| {
+        for value in random {
+            *weights.entry(value.clone()).or_default() += weight;
+        }
+    };
+
+    let mut ret = HashMap::new();
     if let Ok(value) = transform(option) {
-        return Ok(HashMap::from([(value, MAX_WEIGHT)]));
+        ret.insert(value, 1);
+        return Ok(ret);
+    }
+    if is_random(option) {
+        spread(&mut ret, 1);
+        return Ok(ret);
     }
 
     let Some(map) = option.as_mapping() else {
@@ -243,13 +271,14 @@ fn get_option_map<K: for<'a> Deserialize<'a> + std::hash::Hash + Eq>(
         ))?
     };
 
-    let mut ret = HashMap::new();
     for (key, value) in map.iter() {
-        let Ok(key) = transform(key) else { continue };
-        if let Some(v) = value.as_integer() {
-            if v != 0 {
-                ret.insert(key, v as u32);
-            }
+        let Some(weight) = value.as_integer().filter(|weight| *weight > 0) else {
+            continue;
+        };
+        if let Ok(key) = transform(key) {
+            *ret.entry(key).or_default() += weight as u64 * scale;
+        } else if is_random(key) {
+            spread(&mut ret, weight as u64);
         }
     }
 
@@ -419,9 +448,14 @@ mod tests {
             extractor.register_feature(YamlFeature::DeathLink, "deathlink")?;
             extractor.register_feature(YamlFeature::DeathLink, "death_link")?;
             extractor.register_feature(YamlFeature::TrainerSanity, "trainersanity")?;
-            extractor.register_ranged_feature(YamlFeature::OrbSanity, "orbulons", 2, 5, |v| {
-                Ok(v.as_integer().ok_or_else(|| anyhow!("Nope"))? as u64)
-            })?;
+            extractor.register_ranged_feature(
+                YamlFeature::OrbSanity,
+                "orbulons",
+                2,
+                5,
+                &[],
+                |v| Ok(v.as_integer().ok_or_else(|| anyhow!("Nope"))? as u64),
+            )?;
             extractor.with_weight(5000, |extractor: &mut Extractor| -> Result<()> {
                 extractor.register_feature(YamlFeature::DeathLink, "half_deathlink")?;
 
