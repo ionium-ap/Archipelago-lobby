@@ -355,7 +355,7 @@ async fn authorize_page<'a>(
 
     Ok(AuthorizePage::Confirm(ToolConfirmTpl {
         base: TplContext::from_session(
-            "index",
+            "tool-logins",
             session,
             ctx,
             lobby_config,
