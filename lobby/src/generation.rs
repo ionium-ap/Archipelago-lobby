@@ -1,7 +1,7 @@
 use std::{collections::HashSet, path::Path};
 
 use crate::{
-    db::{YamlId, YamlWithoutContent},
+    db::{sanitize_yaml_name, YamlId},
     error::Result,
 };
 use wq::JobId;
@@ -69,10 +69,12 @@ pub fn yaml_file_names(sanitized_names: impl IntoIterator<Item = String>) -> Vec
         .collect()
 }
 
-/// The YAMLs of the room in the order of their slots, with their file names
-pub fn get_slots(room_yamls: &[YamlWithoutContent]) -> Vec<(String, YamlId)> {
-    let file_names = yaml_file_names(room_yamls.iter().map(|yaml| yaml.sanitized_name()));
-    let mut slots = Vec::from_iter(file_names.into_iter().zip(room_yamls.iter().map(|y| y.id)));
+/// The YAMLs of the room in the order of their slots, with their file names. Each YAML is its
+/// id and its player's name as written, in the order the room lists them (by id), which is the
+/// one the zip of the room's YAMLs is made in.
+pub fn get_slots(room_yamls: &[(YamlId, &str)]) -> Vec<(String, YamlId)> {
+    let file_names = yaml_file_names(room_yamls.iter().map(|(_, name)| sanitize_yaml_name(name)));
+    let mut slots = Vec::from_iter(file_names.into_iter().zip(room_yamls.iter().map(|y| y.0)));
     slots.sort_by_cached_key(|(file_name, _)| ap_sort_key(file_name));
 
     slots

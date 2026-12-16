@@ -35,6 +35,7 @@ use crate::index_manager::IndexManager;
 use crate::jobs::OptionsGenQueue;
 use crate::session::Session;
 use crate::views::options_gen::{queue_options_def, GenerationStatus, OptionName, OptionsCache};
+use crate::yaml::compute_ap_slot_names;
 use crate::{Context, LobbyConfig, TplContext};
 
 /// How many filters reviewers can define for a room
@@ -266,7 +267,10 @@ impl From<ReviewFilter> for CustomFilterInfo {
 #[derive(Serialize)]
 struct YamlReview {
     id: YamlId,
+    /// As written in the YAML
     player_name: String,
+    /// What Archipelago will call the slot, see [`compute_ap_slot_names`]
+    slot_name: String,
     owner_name: String,
     /// As a string, JavaScript can't hold Discord IDs as numbers
     owner_id: String,
@@ -843,10 +847,22 @@ async fn review_data(
             filter: FilterRef::Custom(filter),
         }));
 
+        // Plando names other players by what Archipelago calls their slots
+        let slot_names = compute_ap_slot_names(&Vec::from_iter(
+            yamls
+                .iter()
+                .map(|(yaml, _)| (yaml.id, yaml.player_name.as_str())),
+        ));
+        let slot_name_of = |yaml: &db::Yaml| -> String {
+            slot_names
+                .get(&yaml.id)
+                .cloned()
+                .unwrap_or_else(|| yaml.player_name.clone())
+        };
         let room_yamls = yamls
             .iter()
             .map(|(yaml, _)| RoomYaml {
-                player_name: yaml.player_name.clone(),
+                player_name: slot_name_of(yaml),
             })
             .collect::<Vec<_>>();
 
@@ -867,6 +883,7 @@ async fn review_data(
                         checked_at: check.checked_at,
                     })
                 });
+                let slot_name = slot_name_of(yaml);
                 YamlReview {
                     id: yaml.id,
                     player_name: yaml.player_name.clone(),
@@ -875,12 +892,13 @@ async fn review_data(
                     uploaded_at: yaml.created_at,
                     evaluation: evaluate_prepared(
                         prepared,
-                        &yaml.player_name,
+                        &slot_name,
                         &active,
                         options,
                         yaml.location_counts.as_ref().map(|counts| &counts.0),
                         &room_yamls,
                     ),
+                    slot_name,
                     content_sha256: sha256,
                     mark,
                     comment_count: comment_counts.get(&yaml.id).copied().unwrap_or(0),

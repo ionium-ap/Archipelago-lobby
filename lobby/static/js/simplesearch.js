@@ -20,9 +20,11 @@ class SimpleSearch {
         this.items = [];
         for (var element of Array.prototype.slice.call(document.querySelectorAll(itemSelector))) {
             const valueElmt = element.querySelectorAll(valueSelector)[0];
-            // A player is found by their Discord name too, when it's on the page
+            // A player is found by their name as written too, and by their Discord name when
+            // it's on the page
+            const also = [valueElmt.dataset.writtenAs, valueElmt.dataset.discordName];
             this.items.push(new SearchItem(
-                valueElmt.innerText + " " + (valueElmt.dataset.discordName ?? ""),
+                [valueElmt.innerText, ...also.filter((value) => value !== undefined)].join(" "),
                 element
             ));
         }

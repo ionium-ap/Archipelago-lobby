@@ -157,18 +157,19 @@
                 {% else %}
                     <span></span>
                 {% endif %}
-                {# The discord name rides in data-discord-name, which CSS shows next to the
-                   name on hover and with the show-discord-names toggle, and the discord-name
-                   sort and the search read. It stays out of the markup entirely for logged-out
-                   visitors, not merely hidden. The title is when the YAML was uploaded, in
-                   UTC until the script below puts it in the visitor's own time zone. #}
+                {# The name shown is what Archipelago will call the slot. When that isn't the
+                   name as written, it's set apart, and the written one rides in
+                   data-written-as and the title. The discord name rides in data-discord-name,
+                   which CSS shows next to the name on hover and with the show-discord-names
+                   toggle, and the discord-name sort and the search read. It stays out of the
+                   markup entirely for logged-out visitors, not merely hidden. The title also
+                   says when the YAML was uploaded, in UTC until the script below puts it in
+                   the visitor's own time zone. #}
+                {% let slot_name = self.get_slot_name(yaml) %}
+                {% let differs = slot_name != yaml.player_name.as_str() %}
                 {% let uploaded_at = yaml.created_at.format("%Y-%m-%dT%H:%M:%S") %}
                 {% let uploaded_title = yaml.created_at.format("Uploaded %Y-%m-%d %H:%M UTC") %}
-                {% if base.is_logged_in %}
-                    <span class="player-name" data-discord-name="@{{ discord_name }}" data-uploaded-at="{{ uploaded_at }}" title="{{ uploaded_title }}">{{ self.get_slot_name(yaml) }}</span>
-                {% else %}
-                    <span class="player-name" data-uploaded-at="{{ uploaded_at }}" title="{{ uploaded_title }}">{{ self.get_slot_name(yaml) }}</span>
-                {% endif %}
+                <span class="player-name{% if differs %} slot-name-differs{% endif %}"{% if base.is_logged_in %} data-discord-name="@{{ discord_name }}"{% endif %}{% if differs %} data-written-as="{{ yaml.player_name }}"{% endif %} data-uploaded-at="{{ uploaded_at }}" title="{% if differs %}Written as {{ yaml.player_name }}&#10;{% endif %}{{ uploaded_title }}">{{ slot_name }}</span>
                 {{yaml.features|yaml_features|safe}}
                 {% match yaml.last_edited_by_name %}{% when Some with (editor) %}{% if base.is_logged_in %}<i class="fa fa-pen-to-square yaml-edited-indicator" title="Edited by {{+ editor }}"></i>{% else %}<i class="fa fa-pen-to-square yaml-edited-indicator" title="Edited by a helper"></i>{% endif %}{% when None %}{% endmatch %}
             </span>
@@ -252,12 +253,14 @@
         popup.style.position = "absolute"
     }
 
-    // When each YAML was uploaded, in the visitor's own time zone
+    // When each YAML was uploaded, in the visitor's own time zone, under the name as written
+    // when it isn't the one shown
     for (const name of document.querySelectorAll(".player-name[data-uploaded-at]")) {
         const time = Date.parse(name.dataset.uploadedAt + "Z");
         if (!isNaN(time)) {
             const when = new Intl.DateTimeFormat("default", { dateStyle: "medium", timeStyle: "short" }).format(time);
-            name.title = `Uploaded ${when}`;
+            const writtenAs = name.dataset.writtenAs === undefined ? "" : `Written as ${name.dataset.writtenAs}\n`;
+            name.title = `${writtenAs}Uploaded ${when}`;
         }
     }
 

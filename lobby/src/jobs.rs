@@ -450,7 +450,11 @@ pub fn get_yamls_patches_association(
     let reader = BufReader::new(File::open(gen_file)?);
     let zip = zip::ZipArchive::new(reader)?;
 
-    let room_yamls_with_resolved_names = get_slots(&room_yamls);
+    let room_yamls_with_resolved_names = get_slots(&Vec::from_iter(
+        room_yamls
+            .iter()
+            .map(|yaml| (yaml.id, yaml.player_name.as_str())),
+    ));
 
     let mut association = HashMap::new();
     for file_name in zip.file_names() {

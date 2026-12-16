@@ -1,6 +1,4 @@
-use crate::db::{
-    self, Room, Yaml, YamlFile, YamlGame, YamlId, YamlValidationStatus, YamlWithoutContent,
-};
+use crate::db::{self, Room, Yaml, YamlFile, YamlGame, YamlId, YamlValidationStatus};
 use crate::error::{Error, Result, WithContext};
 use crate::extractor::YamlFeatures;
 use crate::generation::get_slots;
@@ -608,12 +606,9 @@ pub fn long_name_warnings(name: &str, document: &str) -> Vec<String> {
 
 /// The name Archipelago will give each YAML's player, as it stands: filled in and cut short.
 /// It counts `{number}` and the like over the YAMLs in the order of their slots, as Archipelago
-/// does, so uploads can change it.
-pub fn compute_ap_slot_names(room_yamls: &[YamlWithoutContent]) -> HashMap<YamlId, String> {
-    let player_names: HashMap<YamlId, &str> = room_yamls
-        .iter()
-        .map(|yaml| (yaml.id, yaml.player_name.as_str()))
-        .collect();
+/// does, so uploads can change it. The YAMLs are as [`get_slots`] takes them.
+pub fn compute_ap_slot_names(room_yamls: &[(YamlId, &str)]) -> HashMap<YamlId, String> {
+    let player_names: HashMap<YamlId, &str> = room_yamls.iter().copied().collect();
 
     let mut counter: Counter<String> = Counter::new();
     get_slots(room_yamls)
@@ -1356,31 +1351,21 @@ Clique:
 
     #[test]
     fn test_slot_names_are_counted_in_slot_order_for_each_yaml() {
-        use crate::db::{BundleId, Json, YamlId, YamlValidationStatus, YamlWithoutContent};
+        use crate::db::YamlId;
         use crate::yaml::compute_ap_slot_names;
 
-        let yaml = |name: &str| YamlWithoutContent {
-            id: YamlId::new_v4(),
-            player_name: name.to_string(),
-            game: "Clique".into(),
-            owner_id: 1,
-            features: Json(Default::default()),
-            validation_status: YamlValidationStatus::Unknown,
-            patch: None,
-            bundle_id: BundleId::new_v4(),
-            password: None,
-            created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
-            last_edited_by_name: None,
-            location_counts: None,
-        };
         // In slot order: `b.yaml`, `Player{number}.yaml`, `Player{number}_0.yaml`
-        let yamls = [yaml("Player{number}"), yaml("Player{number}"), yaml("b")];
+        let yamls = [
+            (YamlId::new_v4(), "Player{number}"),
+            (YamlId::new_v4(), "Player{number}"),
+            (YamlId::new_v4(), "b"),
+        ];
         let names = compute_ap_slot_names(&yamls);
 
         // Two YAMLs of the same name each get their own
-        assert_eq!(names[&yamls[2].id], "b");
-        assert_eq!(names[&yamls[0].id], "Player1");
-        assert_eq!(names[&yamls[1].id], "Player2");
+        assert_eq!(names[&yamls[2].0], "b");
+        assert_eq!(names[&yamls[0].0], "Player1");
+        assert_eq!(names[&yamls[1].0], "Player2");
     }
 
     #[test]

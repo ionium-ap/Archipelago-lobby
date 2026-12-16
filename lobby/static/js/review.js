@@ -393,6 +393,18 @@
 
     const formatCount = (count) => count.toLocaleString();
 
+    // What Archipelago will call the slot, set apart when that isn't the name as written
+    function slotNameCell(yaml) {
+        if (yaml.slot_name === yaml.player_name) {
+            return el("td", { text: yaml.slot_name });
+        }
+        return el("td", {
+            class: "slot-name-differs",
+            title: `Written as ${yaml.player_name}`,
+            text: yaml.slot_name,
+        });
+    }
+
     function locationCell(yaml) {
         const counts = Object.entries(yaml.location_counts ?? {});
         if (counts.length === 0) {
@@ -455,7 +467,7 @@
         return isDone(a.yaml) - isDone(b.yaml)
             || b.rank - a.rank
             || b.flags.length - a.flags.length
-            || a.yaml.player_name.localeCompare(b.yaml.player_name);
+            || a.yaml.slot_name.localeCompare(b.yaml.slot_name);
     }
 
     const byText = (text) => (a, b) => text(a.yaml).localeCompare(text(b.yaml), undefined, { sensitivity: "base" });
@@ -463,7 +475,7 @@
     const REVIEW_ORDER = { unreviewed: 0, changed: 1, needs_changes: 2, ok: 3 };
     // The columns the table can be sorted by, in ascending order
     const SORTS = {
-        player: byText((y) => y.player_name),
+        player: byText((y) => y.slot_name),
         game: byText((y) => y.games.join(", ")),
         // Fewest first, by the most a YAML can have. The ones not counted come first.
         locations: (a, b) => mostLocations(a.yaml) - mostLocations(b.yaml),
@@ -592,7 +604,7 @@
             if (statusFilter.value && reviewState(yaml) !== statusFilter.value) {
                 continue;
             }
-            const haystack = [yaml.player_name, yaml.owner_name, ...yaml.games].join(" ").toLowerCase();
+            const haystack = [yaml.slot_name, yaml.player_name, yaml.owner_name, ...yaml.games].join(" ").toLowerCase();
             if (query && !haystack.includes(query)) {
                 continue;
             }
@@ -644,7 +656,7 @@
             }
 
             body.append(el("tr", { "data-yaml-id": yaml.id, class: isDone(yaml) ? "review-done" : null },
-                el("td", { text: yaml.player_name }),
+                slotNameCell(yaml),
                 el("td", { text: yaml.games.join(", ") }),
                 locationCell(yaml),
                 el("td", { text: yaml.owner_name, title: yaml.owner_id }),
@@ -750,7 +762,7 @@
     function markControl(yaml) {
         const select = el("select", {
             class: `review-mark review-mark-${yaml.mark ? yaml.mark.status : "none"}`,
-            "aria-label": `Review status of ${yaml.player_name}`,
+            "aria-label": `Review status of ${yaml.slot_name}`,
         },
             el("option", { value: "", text: "Not reviewed", selected: !yaml.mark }),
             Object.entries(STATUS_LABELS).map(([value, text]) =>
@@ -796,7 +808,7 @@
             type: "button",
             class: "review-comments-button",
             "data-focus": "comments",
-            "aria-label": `${comments ? `Comments (${comments})` : "Comment"} on ${yaml.player_name}`,
+            "aria-label": `${comments ? `Comments (${comments})` : "Comment"} on ${yaml.slot_name}`,
             text: comments ? `Comments (${comments})` : "Comment",
             onclick: () => openComments(yaml),
         }));
@@ -1016,7 +1028,7 @@
         }
         commentsYaml = yaml;
         document.getElementById("review-comments-title").textContent =
-            `Comments on ${yaml.player_name} (${yaml.games.join(", ")})`;
+            `Comments on ${yaml.slot_name} (${yaml.games.join(", ")})`;
         newComment.value = newCommentDrafts.get(yaml.id) ?? "";
         showCommentsError("");
         commentsList.replaceChildren(el("p", { class: "review-hint", text: "Loading…" }));
@@ -1153,7 +1165,7 @@
             if (commentsDialog.open && commentsYaml === yaml) {
                 showCommentsError(e.message);
             } else {
-                notify(`Couldn't change the comments of ${yaml.player_name}: ${e.message}`);
+                notify(`Couldn't change the comments of ${yaml.slot_name}: ${e.message}`);
             }
             return false;
         }

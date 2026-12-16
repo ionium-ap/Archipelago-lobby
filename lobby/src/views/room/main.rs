@@ -114,8 +114,11 @@ pub async fn room<'a>(
         .any(|yaml| Some(yaml.0.owner_id) == session.user_id);
     let current_user_has_yaml_in_room = user_has_yaml || is_my_room;
 
-    let slot_names =
-        compute_ap_slot_names(&Vec::from_iter(yamls.iter().map(|(yaml, _)| yaml.clone())));
+    let slot_names = compute_ap_slot_names(&Vec::from_iter(
+        yamls
+            .iter()
+            .map(|(yaml, _)| (yaml.id, yaml.player_name.as_str())),
+    ));
 
     Ok(RoomTpl {
         base: TplContext::from_session(

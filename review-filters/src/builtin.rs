@@ -7,6 +7,8 @@ use crate::options::GameOptions;
 use crate::rules::{self, Outcome, RuleResult, Severity};
 
 pub struct RoomYaml {
+    /// What Archipelago calls the YAML's slot, which is the name plando refers to it by: the
+    /// `name` filled in and cut to 16 characters, as the room's YAMLs stand
     pub player_name: String,
 }
 

@@ -452,7 +452,7 @@ impl YamlWithoutContent {
     }
 }
 
-fn sanitize_yaml_name(name: &str) -> String {
+pub fn sanitize_yaml_name(name: &str) -> String {
     let mut sanitized = name.replace(['/', '\\', '<', '>', ':', '?', '*', '|', '"'], "_");
 
     if sanitized.starts_with('.') {

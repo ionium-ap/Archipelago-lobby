@@ -16,7 +16,9 @@ use crate::{
     views::options_gen::OptionsCache,
     yaml::{queue_yaml_validation, YamlValidationJobResult},
 };
-use crate::{generation::get_slots, utils::attachment, views::YamlContent};
+use crate::{
+    generation::get_slots, utils::attachment, views::YamlContent, yaml::compute_ap_slot_names,
+};
 use crate::{
     jobs::GenerationOutDir,
     session::{AdminSession, ChangesData, Session},
@@ -26,7 +28,12 @@ use crate::{
 #[derive(Serialize)]
 pub struct YamlInfo {
     id: YamlId,
+    /// The `name` of the YAML, as written
     player_name: String,
+    /// The name Archipelago gives the slot when it generates the room as it stands: with
+    /// `{number}` and the like filled in, and cut to 16 characters. Not a name a trigger in the
+    /// YAML gives it instead.
+    slot_name: String,
     discord_handle: String,
     discord_id: i64,
     game: String,
@@ -230,13 +237,13 @@ pub(crate) async fn room_info(
         .status(Status::NotFound)?;
 
     let yamls = db::get_yamls_for_room_with_author_names(room_id, &mut conn).await?;
-    let yamls_vec = yamls.iter().map(|(y, _)| y.clone()).collect::<Vec<_>>();
-    let slots = get_slots(&yamls_vec);
-    let slot_map: HashMap<YamlId, usize> = slots
+    let names = Vec::from_iter(yamls.iter().map(|(y, _)| (y.id, y.player_name.as_str())));
+    let slot_map: HashMap<YamlId, usize> = get_slots(&names)
         .iter()
         .enumerate()
         .map(|(index, (_, id))| (*id, index))
         .collect();
+    let mut slot_names = compute_ap_slot_names(&names);
 
     // Same rule as the room page (`views/room/main.rs`): the room URL is visible to an admin (which
     // includes an `X-Api-Key` caller), to the room's author, and to anyone with a YAML in the room.
@@ -259,6 +266,7 @@ pub(crate) async fn room_info(
             .into_iter()
             .map(|(yaml, discord_handle)| YamlInfo {
                 id: yaml.id,
+                slot_name: slot_names.remove(&yaml.id).unwrap_or_default(),
                 player_name: yaml.player_name,
                 discord_id: yaml.owner_id,
                 discord_handle,
@@ -431,8 +439,9 @@ pub(crate) async fn slots_passwords(
     let mut conn = ctx.db_pool.get().await?;
 
     let yamls = db::get_yamls_for_room_with_author_names(room_id, &mut conn).await?;
-    let yamls_vec = yamls.iter().map(|(y, _)| y.clone()).collect::<Vec<_>>();
-    let slots = get_slots(&yamls_vec);
+    let slots = get_slots(&Vec::from_iter(
+        yamls.iter().map(|(y, _)| (y.id, y.player_name.as_str())),
+    ));
 
     let slot_map: HashMap<YamlId, usize> = slots
         .iter()
