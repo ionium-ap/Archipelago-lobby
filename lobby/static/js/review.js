@@ -468,6 +468,8 @@
         // Fewest first, by the most a YAML can have. The ones not counted come first.
         locations: (a, b) => mostLocations(a.yaml) - mostLocations(b.yaml),
         owner: byText((y) => y.owner_name),
+        // Oldest first. The times are ISO, which sort as text.
+        uploaded: (a, b) => a.yaml.uploaded_at.localeCompare(b.yaml.uploaded_at),
         // Least severe first, then fewest
         flags: (a, b) => a.rank - b.rank || a.flags.length - b.flags.length,
         review: (a, b) => REVIEW_ORDER[reviewState(a.yaml)] - REVIEW_ORDER[reviewState(b.yaml)],
@@ -621,7 +623,7 @@
             const text = state.yamls.length === 0
                 ? "There are no YAMLs in this room yet."
                 : "No YAML matches.";
-            body.append(el("tr", {}, el("td", { colspan: 7, text })));
+            body.append(el("tr", {}, el("td", { colspan: 8, text })));
             return;
         }
 
@@ -646,6 +648,7 @@
                 el("td", { text: yaml.games.join(", ") }),
                 locationCell(yaml),
                 el("td", { text: yaml.owner_name, title: yaml.owner_id }),
+                el("td", { class: "shrink", text: formatTime(yaml.uploaded_at) }),
                 flagCell,
                 el("td", { class: "shrink review-mark-cell" }, markControl(yaml)),
                 el("td", { class: "shrink review-actions" },

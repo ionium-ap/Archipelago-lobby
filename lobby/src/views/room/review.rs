@@ -270,6 +270,7 @@ struct YamlReview {
     owner_name: String,
     /// As a string, JavaScript can't hold Discord IDs as numbers
     owner_id: String,
+    uploaded_at: NaiveDateTime,
     #[serde(flatten)]
     evaluation: YamlEvaluation,
     /// Of the content the YAML has now, for marks to say which version they're about
@@ -871,6 +872,7 @@ async fn review_data(
                     player_name: yaml.player_name.clone(),
                     owner_name: owner_name.clone(),
                     owner_id: yaml.owner_id.to_string(),
+                    uploaded_at: yaml.created_at,
                     evaluation: evaluate_prepared(
                         prepared,
                         &yaml.player_name,

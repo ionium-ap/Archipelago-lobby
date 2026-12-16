@@ -61,6 +61,9 @@ pub struct Yaml {
     pub last_edited_by_name: Option<String>,
     pub last_edited_at: Option<NaiveDateTime>,
     pub location_counts: Option<Json<LocationCounts>>,
+    /// When it was uploaded
+    #[serde(skip)]
+    pub created_at: NaiveDateTime,
 }
 
 #[derive(Clone, Debug, Selectable, Queryable)]

@@ -719,8 +719,15 @@ body:has(dialog[open])
   margin-left: 0.5em
   cursor: pointer
 
-td:hover span[title]::after, .show-discord-names span[title]::after
+td:hover span[title]:not(.player-name)::after, .show-discord-names span[title]:not(.player-name)::after
   content: " (" attr(title) ")"
+
+// A player name's title is when the YAML was uploaded, for its tooltip. The text next to it
+// is its owner's Discord name.
+td:hover .player-name[data-discord-name]::after, .show-discord-names .player-name[data-discord-name]::after
+  content: " (" attr(data-discord-name) ")"
+
+td:hover span[title]::after, .show-discord-names span[title]::after, td:hover .player-name[data-discord-name]::after, .show-discord-names .player-name[data-discord-name]::after
   font-size: 0.8em
   padding-left: 1em
   color: #bbb
@@ -777,7 +784,7 @@ td:hover span[title]::after, .show-discord-names span[title]::after
         align-items: center
         gap: 0.25em
 
-      span[title]::after
+      span[title]::after, .player-name[data-discord-name]::after
         grid-column: -3/3
         text-align: center
         padding-left: 0

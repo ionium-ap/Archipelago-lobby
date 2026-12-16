@@ -20,8 +20,9 @@ class SimpleSearch {
         this.items = [];
         for (var element of Array.prototype.slice.call(document.querySelectorAll(itemSelector))) {
             const valueElmt = element.querySelectorAll(valueSelector)[0];
+            // A player is found by their Discord name too, when it's on the page
             this.items.push(new SearchItem(
-                valueElmt.innerText + " " + valueElmt.title,
+                valueElmt.innerText + " " + (valueElmt.dataset.discordName ?? ""),
                 element
             ));
         }

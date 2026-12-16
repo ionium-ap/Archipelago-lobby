@@ -157,13 +157,17 @@
                 {% else %}
                     <span></span>
                 {% endif %}
-                {# The discord name rides in the title attribute, which the show-discord-names
-                   toggle reveals via CSS and the discord-name sort reads, so it stays out of
-                   the markup entirely for logged-out visitors, not merely hidden. #}
+                {# The discord name rides in data-discord-name, which CSS shows next to the
+                   name on hover and with the show-discord-names toggle, and the discord-name
+                   sort and the search read. It stays out of the markup entirely for logged-out
+                   visitors, not merely hidden. The title is when the YAML was uploaded, in
+                   UTC until the script below puts it in the visitor's own time zone. #}
+                {% let uploaded_at = yaml.created_at.format("%Y-%m-%dT%H:%M:%S") %}
+                {% let uploaded_title = yaml.created_at.format("Uploaded %Y-%m-%d %H:%M UTC") %}
                 {% if base.is_logged_in %}
-                    <span class="player-name" title="@{{ discord_name }}">{{yaml.player_name}}</span>
+                    <span class="player-name" data-discord-name="@{{ discord_name }}" data-uploaded-at="{{ uploaded_at }}" title="{{ uploaded_title }}">{{yaml.player_name}}</span>
                 {% else %}
-                    <span class="player-name">{{yaml.player_name}}</span>
+                    <span class="player-name" data-uploaded-at="{{ uploaded_at }}" title="{{ uploaded_title }}">{{yaml.player_name}}</span>
                 {% endif %}
                 {{yaml.features|yaml_features|safe}}
                 {% match yaml.last_edited_by_name %}{% when Some with (editor) %}{% if base.is_logged_in %}<i class="fa fa-pen-to-square yaml-edited-indicator" title="Edited by {{+ editor }}"></i>{% else %}<i class="fa fa-pen-to-square yaml-edited-indicator" title="Edited by a helper"></i>{% endif %}{% when None %}{% endmatch %}
@@ -248,6 +252,15 @@
         popup.style.position = "absolute"
     }
 
+    // When each YAML was uploaded, in the visitor's own time zone
+    for (const name of document.querySelectorAll(".player-name[data-uploaded-at]")) {
+        const time = Date.parse(name.dataset.uploadedAt + "Z");
+        if (!isNaN(time)) {
+            const when = new Intl.DateTimeFormat("default", { dateStyle: "medium", timeStyle: "short" }).format(time);
+            name.title = `Uploaded ${when}`;
+        }
+    }
+
     // Search field
     const search = new SimpleSearch('search', '.yamls tbody > tr', '.player-name');
 
@@ -298,7 +311,7 @@
                 case "game-name":
                     return row.children[1].innerText.toLowerCase()
                 case "discord-name":
-                    return row.children[0].getElementsByClassName("player-name")[0].title.toLowerCase()
+                    return row.children[0].getElementsByClassName("player-name")[0].dataset.discordName.toLowerCase()
                 case "validation-status":
                     break
                 case "player-name":
