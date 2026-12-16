@@ -32,8 +32,8 @@ where
 
 impl ApiError {
     /// An error that reached the client through `?`, without a status from the route: the
-    /// status of a [`ForClient`] message, a 404 for something that isn't there, so the client
-    /// doesn't retry it, and a 500 otherwise
+    /// status of a [`ForClient`] message, a 404 for a record the database doesn't have, so the
+    /// client doesn't retry it, and a 500 otherwise
     fn without_status(error: anyhow::Error) -> Self {
         let status = match cause_of(&error) {
             Cause::Request(status) => status,
@@ -121,14 +121,15 @@ const INTERNAL_ERROR_MESSAGE: &str = "The lobby ran into a problem: try again la
 /// Which messages need it depends on how the route answers:
 ///
 /// - A route that returns [`Error`] shows a browser every message, on the page it redirects
-///   to. A tool is only shown these, or one about a record or file that isn't there: anything
+///   to. A tool is only shown these, or one about a record the database doesn't have: anything
 ///   else is answered as a failure of the lobby, and only logged. A tool can only send GET
 ///   requests, so on these routes only the messages of the GET routes need it.
 /// - A route that returns [`ApiError`] shows any message sent with a status below 500, to
 ///   whoever asked. Through `?`, a message marked here is sent with its own status. With a
-///   5xx, whether the route set it or `?` did, only these and a message about something that
-///   isn't there are shown, to browsers as much as tools. On these routes, a message meant for
-///   the user that reaches it through `?`, or is sent with a 5xx, needs it, whatever the method.
+///   5xx, whether the route set it or `?` did, only these and a message about a record the
+///   database doesn't have are shown, to browsers as much as tools. On these routes, a message
+///   meant for the user that reaches it through `?`, or is sent with a 5xx, needs it, whatever
+///   the method.
 ///
 /// A status the route sets with [`WithStatus::status`] wins over the one marked here.
 #[derive(Debug)]
@@ -178,7 +179,7 @@ pub fn unavailable(message: impl Into<String>) -> anyhow::Error {
 enum Cause {
     /// A message for whoever sent the request, with its status, see [`ForClient`]
     Request(Status),
-    /// A record the database doesn't have, or a file that isn't there
+    /// A record the database doesn't have
     NotFound,
     /// Anything else: a failure of the lobby or of what it runs on, such as the database. The
     /// client should try again later rather than change its request, and isn't shown the
@@ -194,10 +195,9 @@ fn cause_of(error: &anyhow::Error) -> Cause {
             }
             return Cause::Internal;
         }
-        if let Some(error) = cause.downcast_ref::<std::io::Error>() {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                return Cause::NotFound;
-            }
+        // A file or socket the lobby itself expected, even one that isn't there: a path a
+        // client chose is answered with `missing` where it is opened
+        if cause.is::<std::io::Error>() {
             return Cause::Internal;
         }
         if let Some(message) = cause.downcast_ref::<ForClient>() {
@@ -307,8 +307,8 @@ impl Responder<'_, 'static> for BearerError {
 impl ApiError {
     /// The message sent with this error. A status below 500 is the route refusing the request,
     /// and its message is for the client. A 5xx, whether the route set it or `?` did, only
-    /// shows a message marked [`ForClient`] or about something that isn't there: any other
-    /// failure keeps its details to the log.
+    /// shows a message marked [`ForClient`] or about a record the database doesn't have: any
+    /// other failure keeps its details to the log.
     fn message(&self) -> String {
         if self.status.code >= 500 && cause_of(&self.error) == Cause::Internal {
             tracing::error!(error = ?self.error, status = self.status.code, "Request failed");
@@ -384,10 +384,25 @@ mod tests {
             for_tool(missing.context("Couldn't find the room")),
             (Status::NotFound, "Couldn't find the room".into())
         );
+    }
+
+    #[test]
+    fn a_file_or_socket_the_lobby_expected_is_its_own_failure() {
+        let internal = (Status::InternalServerError, INTERNAL_ERROR_MESSAGE.into());
 
         let missing_file: Result<()> =
             Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
-        assert_eq!(for_tool(missing_file).0, Status::NotFound);
+        assert_eq!(
+            for_tool(missing_file.context("Can't open the apworld")),
+            internal
+        );
+
+        // Valkey over a unix socket that's gone while it restarts
+        let queue: Result<()> = Err(wq::WorkQueueError::from(redis::RedisError::from(
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        ))
+        .into());
+        assert_eq!(for_tool(queue), internal);
     }
 
     #[test]
@@ -436,7 +451,7 @@ mod tests {
     fn an_api_error_through_question_mark_gets_its_status_from_its_cause() {
         let missing_file: ApiResult<()> =
             Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
-        assert_eq!(api_status(missing_file), Status::NotFound);
+        assert_eq!(api_status(missing_file), Status::InternalServerError);
 
         let not_found: Result<()> = Err(diesel::result::Error::NotFound.into());
         let not_found: ApiResult<()> = not_found.map_err(ApiError::from);
