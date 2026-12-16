@@ -568,8 +568,7 @@ pub(crate) async fn game_options(
         options_gen_queue,
         options_cache,
     )
-    .await
-    .status(Status::InternalServerError)?;
+    .await?;
 
     let result: Vec<OptionInfo> = options
         .iter()
