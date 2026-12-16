@@ -1,6 +1,9 @@
-use crate::db::{self, Room, Yaml, YamlFile, YamlGame, YamlValidationStatus};
+use crate::db::{
+    self, Room, Yaml, YamlFile, YamlGame, YamlId, YamlValidationStatus, YamlWithoutContent,
+};
 use crate::error::{Error, Result, WithContext};
 use crate::extractor::YamlFeatures;
+use crate::generation::get_slots;
 use crate::jobs::{YamlValidationParams, YamlValidationQueue};
 use crate::session::LoggedInSession;
 
@@ -14,6 +17,7 @@ use diesel_async::{AsyncConnection, AsyncPgConnection};
 use itertools::Itertools;
 
 use rocket::State;
+use saphyr::{LoadableYamlNode, YamlOwned as Value};
 use semver::Version;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufReader;
@@ -269,17 +273,39 @@ pub async fn parse_and_validate_yamls_for_room<'a>(
     Ok(games)
 }
 
+/// Capital letters that the lobby lowercases (Rust's tables, Unicode 17.0) or folds (the
+/// `caseless` crate's, Unicode 16.0), but that the generator's Python 3.12 (Unicode 15.0)
+/// doesn't know and leaves as they are. With one in a name, the lobby can't tell which slot
+/// Archipelago gives it, nor whether Archipelago takes it for a duplicate. Found by comparing
+/// `lower()` and `casefold()` of every code point in Python 3.12 against Rust: they agree on
+/// all the others, Greek and its final sigma included. A letter refused that Archipelago would
+/// read the same costs nothing, so the generator moving to a newer Python needs no change here.
+const LETTERS_NEWER_THAN_THE_GENERATOR: &[std::ops::RangeInclusive<char>] = &[
+    '\u{1C89}'..='\u{1C89}',
+    '\u{A7CB}'..='\u{A7CC}',
+    '\u{A7CE}'..='\u{A7CE}',
+    '\u{A7D2}'..='\u{A7D2}',
+    '\u{A7D4}'..='\u{A7D4}',
+    '\u{A7DA}'..='\u{A7DA}',
+    '\u{A7DC}'..='\u{A7DC}',
+    '\u{10D50}'..='\u{10D65}',
+    '\u{16EA0}'..='\u{16EB8}',
+];
+
 fn validate_player_name<'a>(
     original_player_name: &'a String,
     players_in_room: &HashSet<String>,
     player_counter: &'a mut Counter<String>,
 ) -> Result<String> {
-    // AP 0.5.0 doesn't like non ASCII names while hosting.
-    if !original_player_name.is_ascii() {
-        return Err(Error(anyhow::anyhow!(format!(
-            "Your YAML contains an invalid name: {}.",
-            original_player_name
-        ))));
+    if let Some(letter) = original_player_name.chars().find(|c| {
+        LETTERS_NEWER_THAN_THE_GENERATOR
+            .iter()
+            .any(|r| r.contains(c))
+    }) {
+        return Err(Error(anyhow::anyhow!(
+            "Your YAML contains an invalid name: {original_player_name}. Its letter {letter} \
+             is too new for Archipelago to read the way the lobby does"
+        )));
     }
 
     if let Err(e) = parse_player_name(original_player_name) {
@@ -506,10 +532,12 @@ fn parse_player_name(name: &str) -> std::result::Result<Vec<NamePart>, NameError
     Ok(parts)
 }
 
-pub fn get_ap_player_name<'a>(
-    original_name: &'a str,
-    player_counter: &'a mut Counter<String>,
-) -> String {
+pub fn get_ap_player_name(original_name: &str, player_counter: &mut Counter<String>) -> String {
+    cut_to_archipelagos_length(&expand_player_name(original_name, player_counter))
+}
+
+/// The name with `{number}` and the like filled in, before Archipelago cuts it to its length
+fn expand_player_name(original_name: &str, player_counter: &mut Counter<String>) -> String {
     let lowercase_name = original_name.to_lowercase();
     player_counter[&lowercase_name] += 1;
 
@@ -531,31 +559,70 @@ pub fn get_ap_player_name<'a>(
         }
     }
 
-    let new_name = new_name.trim_start();
-
-    new_name[..std::cmp::min(new_name.len(), 16)]
-        .trim_end()
-        .to_string()
+    new_name
 }
 
-pub fn compute_ap_slot_names(player_names: &[&str]) -> HashMap<String, String> {
-    let mut sorted_indices: Vec<usize> = (0..player_names.len()).collect();
-    sorted_indices.sort_by(|&a, &b| {
-        player_names[a]
-            .to_lowercase()
-            .cmp(&player_names[b].to_lowercase())
-    });
+/// The most characters Archipelago keeps of a name, which Python counts in code points, as
+/// `chars` does
+const MAX_NAME_LENGTH: usize = 16;
 
-    let mut result = HashMap::new();
-    let mut counter: Counter<String> = Counter::new();
+fn cut_to_archipelagos_length(name: &str) -> String {
+    let name = String::from_iter(name.trim_start().chars().take(MAX_NAME_LENGTH));
+    name.trim_end().to_string()
+}
 
-    for &idx in &sorted_indices {
-        let name = player_names[idx];
-        let truncated = get_ap_player_name(name, &mut counter);
-        result.insert(name.to_string(), truncated);
+/// A warning for each name the YAML can give its player that Archipelago would cut short:
+/// `name` as it's written, and any that a trigger or a linked option can set. A name is shown
+/// as it would be for the first player of that name, which is how it is without `{number}`
+/// and the like in it.
+pub fn long_name_warnings(name: &str, document: &str) -> Vec<String> {
+    let triggered = Value::load_from_str(document)
+        .ok()
+        .and_then(|docs| docs.into_iter().next())
+        .map(|yaml| review_filters::triggers::possible_names(&yaml))
+        .unwrap_or_default();
+
+    let mut warnings = Vec::new();
+    for candidate in std::iter::once(name).chain(triggered.iter().map(String::as_str)) {
+        let expanded = expand_player_name(candidate, &mut Counter::new());
+        let cut = cut_to_archipelagos_length(&expanded);
+        if cut == expanded.trim() {
+            continue;
+        }
+        if candidate == name {
+            warnings.push(format!(
+                "The name '{name}' is longer than the {MAX_NAME_LENGTH} characters Archipelago \
+                 keeps: it will be '{cut}'."
+            ));
+        } else {
+            warnings.push(format!(
+                "A trigger in the YAML of '{name}' can change its name to '{candidate}', \
+                 longer than the {MAX_NAME_LENGTH} characters Archipelago keeps: it would be \
+                 '{cut}'."
+            ));
+        }
     }
 
-    result
+    warnings
+}
+
+/// The name Archipelago will give each YAML's player, as it stands: filled in and cut short.
+/// It counts `{number}` and the like over the YAMLs in the order of their slots, as Archipelago
+/// does, so uploads can change it.
+pub fn compute_ap_slot_names(room_yamls: &[YamlWithoutContent]) -> HashMap<YamlId, String> {
+    let player_names: HashMap<YamlId, &str> = room_yamls
+        .iter()
+        .map(|yaml| (yaml.id, yaml.player_name.as_str()))
+        .collect();
+
+    let mut counter: Counter<String> = Counter::new();
+    get_slots(room_yamls)
+        .into_iter()
+        .map(|(_, yaml_id)| {
+            let name = get_ap_player_name(player_names[&yaml_id], &mut counter);
+            (yaml_id, name)
+        })
+        .collect()
 }
 
 fn is_reserved_name(player_name: &str) -> bool {
@@ -1204,6 +1271,155 @@ mod tests {
             &mut player_counter
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_validate_player_name_takes_letters_beyond_ascii() {
+        use crate::yaml::validate_player_name;
+        use std::collections::HashSet;
+
+        for name in ["Zoë", "Straße", "ΟΔΟΣ", "日本語", "Ꭰ", "🦀"] {
+            let validated =
+                validate_player_name(&name.to_string(), &HashSet::new(), &mut Counter::new());
+            assert_eq!(validated.unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn test_validate_player_name_refuses_letters_newer_than_the_generator() {
+        use crate::yaml::validate_player_name;
+        use std::collections::HashSet;
+
+        // A Latin letter of Unicode 16, one of Garay (16) and one of Beria Erfe (17)
+        for name in ["a\u{A7CB}", "\u{10D50}", "x\u{16EB8}"] {
+            let validated =
+                validate_player_name(&name.to_string(), &HashSet::new(), &mut Counter::new());
+            assert!(validated.is_err(), "{name:?}");
+        }
+    }
+
+    /// The letters refused were found with these tables: newer ones can lowercase or fold more
+    /// letters than the generator's Python does. If this fails, compare `lower()` and
+    /// `casefold()` of every code point in the generator's Python against Rust's
+    /// `to_lowercase()` and `caseless::default_case_fold_str` again, and update
+    /// `LETTERS_NEWER_THAN_THE_GENERATOR`.
+    #[test]
+    fn test_unicode_tables_are_the_ones_the_refused_letters_were_found_with() {
+        assert_eq!(char::UNICODE_VERSION, (17, 0, 0));
+        assert_eq!(caseless::UNICODE_VERSION, (16, 0, 0));
+    }
+
+    #[test]
+    fn test_long_name_warnings_for_a_name_archipelago_cuts() {
+        use crate::yaml::long_name_warnings;
+
+        let document = "name: x\ngame: Clique\nClique: {}\n";
+        assert!(long_name_warnings("Sixteen Letters!", document).is_empty());
+        // 16 once `{number}` is filled in
+        assert!(long_name_warnings("Fifteen Letters{number}", document).is_empty());
+
+        let warnings = long_name_warnings("Seventeen letters", document);
+        assert_eq!(
+            warnings,
+            [
+                "The name 'Seventeen letters' is longer than the 16 characters Archipelago keeps: \
+              it will be 'Seventeen letter'."
+            ]
+        );
+    }
+
+    #[test]
+    fn test_long_name_warnings_for_a_name_a_trigger_sets() {
+        use crate::yaml::long_name_warnings;
+
+        let document = r#"
+name: Short
+game: Clique
+triggers:
+  - option_category: Clique
+    option_name: hard_mode
+    option_result: true
+    options:
+      null:
+        name: A name much too long
+Clique:
+  hard_mode: true
+"#;
+        assert_eq!(
+            long_name_warnings("Short", document),
+            [
+                "A trigger in the YAML of 'Short' can change its name to 'A name much too long', \
+              longer than the 16 characters Archipelago keeps: it would be 'A name much too'."
+            ]
+        );
+    }
+
+    #[test]
+    fn test_slot_names_are_counted_in_slot_order_for_each_yaml() {
+        use crate::db::{BundleId, Json, YamlId, YamlValidationStatus, YamlWithoutContent};
+        use crate::yaml::compute_ap_slot_names;
+
+        let yaml = |name: &str| YamlWithoutContent {
+            id: YamlId::new_v4(),
+            player_name: name.to_string(),
+            game: "Clique".into(),
+            owner_id: 1,
+            features: Json(Default::default()),
+            validation_status: YamlValidationStatus::Unknown,
+            patch: None,
+            bundle_id: BundleId::new_v4(),
+            password: None,
+            created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+            last_edited_by_name: None,
+            location_counts: None,
+        };
+        // In slot order: `b.yaml`, `Player{number}.yaml`, `Player{number}_0.yaml`
+        let yamls = [yaml("Player{number}"), yaml("Player{number}"), yaml("b")];
+        let names = compute_ap_slot_names(&yamls);
+
+        // Two YAMLs of the same name each get their own
+        assert_eq!(names[&yamls[2].id], "b");
+        assert_eq!(names[&yamls[0].id], "Player1");
+        assert_eq!(names[&yamls[1].id], "Player2");
+    }
+
+    #[test]
+    fn test_ap_name_is_cut_at_16_characters_not_bytes() {
+        let mut counter = Counter::new();
+        let name = "é".repeat(20);
+        assert_eq!(get_ap_player_name(&name, &mut counter), "é".repeat(16));
+        assert_eq!(
+            get_ap_player_name("  日本語日本語日本語日本語日本語日本語", &mut counter),
+            "日本語日本語日本語日本語日本語日"
+        );
+    }
+
+    #[test]
+    fn test_validate_player_name_duplicates_are_found_as_archipelago_lowercases() {
+        use crate::yaml::validate_player_name;
+        use std::collections::HashSet;
+
+        let mut players_in_room = HashSet::new();
+        let mut player_counter = Counter::new();
+        for name in ["ΟΔΟΣ", "Straße"] {
+            let name =
+                validate_player_name(&name.to_string(), &players_in_room, &mut player_counter)
+                    .unwrap();
+            players_in_room.insert(name.to_lowercase());
+        }
+
+        // Python's `lower()` makes both `οδος`, with a final sigma
+        assert!(
+            validate_player_name(&"οδος".to_string(), &players_in_room, &mut player_counter)
+                .is_err()
+        );
+        // But not `straße` and `strasse`: Archipelago takes the two
+        assert!(validate_player_name(
+            &"Strasse".to_string(),
+            &players_in_room,
+            &mut player_counter
+        )
+        .is_ok());
     }
 
     #[test]

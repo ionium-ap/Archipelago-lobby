@@ -15,7 +15,6 @@ use askama::Template;
 use askama_web::WebTemplate;
 use deadpool_redis::Pool as RedisPool;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
-use http::header::CONTENT_DISPOSITION;
 use indexmap::IndexMap;
 use redis::AsyncCommands;
 use review_filters::{GameOptions, OptionDefault, OptionKind, OptionValues};
@@ -1356,10 +1355,9 @@ async fn download_yaml<'a>(
 
     let yaml = write_yaml(&game_name, player_name, description, &game_options)?;
 
-    let value = format!("attachment; filename=\"{}.yaml\"", player_name);
     Ok(YamlDownload {
         content: yaml,
-        headers: Header::new(CONTENT_DISPOSITION.as_str(), value),
+        headers: crate::utils::attachment(&format!("{player_name}.yaml")),
     })
 }
 

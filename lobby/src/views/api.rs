@@ -2,16 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
 use chrono::{NaiveDateTime, Utc};
-use http::header::CONTENT_DISPOSITION;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use rocket::{
-    delete, get,
-    http::{Header, Status},
-    post, put, routes,
-    serde::json::Json,
-    State,
-};
+use rocket::{delete, get, http::Status, post, put, routes, serde::json::Json, State};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -23,7 +16,7 @@ use crate::{
     views::options_gen::OptionsCache,
     yaml::{queue_yaml_validation, YamlValidationJobResult},
 };
-use crate::{generation::get_slots, views::YamlContent};
+use crate::{generation::get_slots, utils::attachment, views::YamlContent};
 use crate::{
     jobs::GenerationOutDir,
     session::{AdminSession, ChangesData, Session},
@@ -298,11 +291,9 @@ pub(crate) async fn download_yaml<'a>(
         .context("Couldn't find this YAML in this room")
         .status(Status::NotFound)?;
 
-    let value = format!("attachment; filename=\"{}.yaml\"", yaml.sanitized_name());
-
     Ok(YamlContent {
         content: yaml.current_content().to_string(),
-        headers: Header::new(CONTENT_DISPOSITION.as_str(), value),
+        headers: attachment(&format!("{}.yaml", yaml.sanitized_name())),
     })
 }
 
@@ -325,11 +316,9 @@ pub(crate) async fn download_bundle<'a>(
         .context("Couldn't find the YAML bundle")
         .status(Status::NotFound)?;
 
-    let value = format!("attachment; filename=\"{}.yaml\"", bundle.file_name());
-
     Ok(YamlContent {
         content: bundle.as_yaml(),
-        headers: Header::new(CONTENT_DISPOSITION.as_str(), value),
+        headers: attachment(&format!("{}.yaml", bundle.file_name())),
     })
 }
 

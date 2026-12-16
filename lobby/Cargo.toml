@@ -62,6 +62,9 @@ deadpool-redis = "0.23.0"
 flate2 = "1.1"
 redis = "1.0.5"
 indexmap = { version = "2.12.1", features = ["serde"] }
+# Python's `str.casefold()`, which Archipelago orders the YAMLs it generates from by
+caseless = "0.2.2"
+percent-encoding = "2.3"
 
 [dev-dependencies]
 tempfile = "3.10.1"

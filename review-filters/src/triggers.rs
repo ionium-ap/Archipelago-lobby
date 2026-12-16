@@ -267,13 +267,49 @@ pub fn resolve_triggers(yaml: &Value) -> Value {
 /// each, which the YAML still has when it doesn't fire. The game sections' triggers run after
 /// the roll and can't change it.
 pub fn resolve_triggers_and_games(yaml: &Value) -> (Value, Vec<String>) {
-    let mut current = yaml.clone();
     let mut games = Vec::new();
-    add_games(&mut games, &current);
+    let resolved = resolve_step_by_step(yaml, |current, game_rolled| {
+        if !game_rolled {
+            add_games(&mut games, current);
+        }
+    });
+
+    (resolved, games)
+}
+
+/// The names the YAML could roll for its player, once each, as written: before Archipelago
+/// fills in `{number}` and the like, and cuts them to 16 characters. Archipelago rolls `name`
+/// after the linked options and all the triggers, the game sections' included, so these are
+/// the names any of them could set, and the name from before each.
+pub fn possible_names(yaml: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    resolve_step_by_step(yaml, |current, _| {
+        let Some(name) = current.as_mapping_get("name") else {
+            return;
+        };
+        for name in possible_choices(name)
+            .into_iter()
+            .filter_map(yaml_value_as_string)
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    });
+
+    names
+}
+
+/// Applies the YAML's linked options and triggers like `resolve_triggers`, and shows `seen`
+/// the YAML at the start and after each step, with whether Archipelago has rolled the game by
+/// then: it rolls it before the game sections' triggers.
+fn resolve_step_by_step(yaml: &Value, mut seen: impl FnMut(&Value, bool)) -> Value {
+    let mut current = yaml.clone();
+    seen(&current, false);
 
     for options in &linked_options(yaml) {
         apply_options(&mut current, options);
-        add_games(&mut games, &current);
+        seen(&current, false);
     }
 
     let top_level: Vec<Trigger> = current
@@ -282,14 +318,15 @@ pub fn resolve_triggers_and_games(yaml: &Value) -> (Value, Vec<String>) {
         .unwrap_or_default();
     for trigger in &top_level {
         apply_trigger(&mut current, trigger);
-        add_games(&mut games, &current);
+        seen(&current, false);
     }
 
     for trigger in &game_section_triggers(&current) {
         apply_trigger(&mut current, trigger);
+        seen(&current, true);
     }
 
-    (current, games)
+    current
 }
 
 /// Adds the games the YAML can roll as it stands to `games`, those not in it yet
@@ -443,6 +480,73 @@ mod tests {
             .into_iter()
             .next()
             .unwrap()
+    }
+
+    #[test]
+    fn test_possible_names_without_triggers() {
+        let yaml = parse_yaml("name: Alice\ngame: Test\nTest: {}\n");
+        assert_eq!(possible_names(&yaml), ["Alice"]);
+    }
+
+    #[test]
+    fn test_possible_names_from_every_kind_of_trigger() {
+        // A linked option, a top-level trigger, and a game section's trigger, which Archipelago
+        // runs before it rolls the name, and which can roll the name from weights
+        let raw = r#"
+name: Alice
+game: Test
+linked_options:
+  - name: longer
+    options:
+      null:
+        name: AliceFromLinkedOptions
+    percentage: 50
+triggers:
+  - option_category: Test
+    option_name: mode
+    option_result: hard
+    options:
+      null:
+        name: AliceFromATopLevelTrigger
+Test:
+  mode: hard
+  triggers:
+    - option_category: Test
+      option_name: mode
+      option_result: hard
+      options:
+        "":
+          name:
+            AliceFromAGameSection: 1
+            Never: 0
+"#;
+        assert_eq!(
+            possible_names(&parse_yaml(raw)),
+            [
+                "Alice",
+                "AliceFromLinkedOptions",
+                "AliceFromATopLevelTrigger",
+                "AliceFromAGameSection"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_possible_names_leaves_out_a_trigger_that_cannot_fire() {
+        let raw = r#"
+name: Alice
+game: Test
+triggers:
+  - option_category: Test
+    option_name: mode
+    option_result: hard
+    options:
+      null:
+        name: Bob
+Test:
+  mode: easy
+"#;
+        assert_eq!(possible_names(&parse_yaml(raw)), ["Alice"]);
     }
 
     #[test]

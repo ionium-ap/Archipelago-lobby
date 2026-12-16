@@ -55,7 +55,7 @@
         {% let is_my_yaml = (Some(yaml.owner_id) == base.user_id.as_ref()) %}
         {% if is_my_yaml %}
         <tr>
-            <td>{{ self.get_truncated_name(yaml.player_name) }}</td>
+            <td>{{ self.get_slot_name(yaml) }}</td>
             <td>{{ self.get_game_display_name(yaml.game) }}</td>
             <td>{% match yaml.password %}{% when Some with (pwd) %}{{ pwd }}{% when None %}-{% endmatch %}</td>
             <td>{% if yaml.patch.is_some() %}<a href="/room/{{room.id}}/patch/{{yaml.id}}">Download</a>{% else %}-{% endif %}</td>
@@ -165,9 +165,9 @@
                 {% let uploaded_at = yaml.created_at.format("%Y-%m-%dT%H:%M:%S") %}
                 {% let uploaded_title = yaml.created_at.format("Uploaded %Y-%m-%d %H:%M UTC") %}
                 {% if base.is_logged_in %}
-                    <span class="player-name" data-discord-name="@{{ discord_name }}" data-uploaded-at="{{ uploaded_at }}" title="{{ uploaded_title }}">{{yaml.player_name}}</span>
+                    <span class="player-name" data-discord-name="@{{ discord_name }}" data-uploaded-at="{{ uploaded_at }}" title="{{ uploaded_title }}">{{ self.get_slot_name(yaml) }}</span>
                 {% else %}
-                    <span class="player-name" data-uploaded-at="{{ uploaded_at }}" title="{{ uploaded_title }}">{{yaml.player_name}}</span>
+                    <span class="player-name" data-uploaded-at="{{ uploaded_at }}" title="{{ uploaded_title }}">{{ self.get_slot_name(yaml) }}</span>
                 {% endif %}
                 {{yaml.features|yaml_features|safe}}
                 {% match yaml.last_edited_by_name %}{% when Some with (editor) %}{% if base.is_logged_in %}<i class="fa fa-pen-to-square yaml-edited-indicator" title="Edited by {{+ editor }}"></i>{% else %}<i class="fa fa-pen-to-square yaml-edited-indicator" title="Edited by a helper"></i>{% endif %}{% when None %}{% endmatch %}

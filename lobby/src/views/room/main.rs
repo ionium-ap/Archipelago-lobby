@@ -4,15 +4,15 @@ use std::io::{BufReader, Cursor, Read, Write};
 
 use crate::db::{self, BundleId, Json, NewYaml, Room, RoomId, YamlId, YamlWithoutContent};
 use crate::error::{missing, Error, RedirectTo, Result, WithContext};
-use crate::generation::get_generation_info;
+use crate::generation::{get_generation_info, yaml_file_names};
 use crate::index_manager::IndexManager;
 use crate::jobs::{GenerationOutDir, YamlValidationQueue};
 use crate::session::{ChangesData, LoggedInSession, Session};
-use crate::utils::{NamedBuf, ZipFile};
+use crate::utils::{attachment, NamedBuf, ZipFile};
 use crate::views::api;
 use crate::views::filters;
 use crate::views::utils::{base_chip, BaseChip};
-use crate::yaml::{compute_ap_slot_names, YamlValidationResult};
+use crate::yaml::{compute_ap_slot_names, long_name_warnings, YamlValidationResult};
 use crate::{Context, LobbyConfig, TplContext};
 use askama::Template;
 use askama_web::WebTemplate;
@@ -44,8 +44,8 @@ pub struct RoomTpl<'a> {
     room_info: Option<db::RoomInfo>,
     current_user_has_yaml_in_room: bool,
     game_display_names: HashMap<String, String>,
-    // Map from original player name to AP truncated slot name
-    truncated_names: HashMap<String, String>,
+    /// The name Archipelago will give each YAML's player, see [`compute_ap_slot_names`]
+    slot_names: HashMap<YamlId, String>,
     base_chip: BaseChip,
 }
 
@@ -57,11 +57,11 @@ impl RoomTpl<'_> {
             .unwrap_or(game)
     }
 
-    fn get_truncated_name<'a>(&'a self, player_name: &'a str) -> &'a str {
-        self.truncated_names
-            .get(player_name)
+    fn get_slot_name<'a>(&'a self, yaml: &'a YamlWithoutContent) -> &'a str {
+        self.slot_names
+            .get(&yaml.id)
             .map(|s| s.as_str())
-            .unwrap_or(player_name)
+            .unwrap_or(&yaml.player_name)
     }
 }
 
@@ -114,15 +114,8 @@ pub async fn room<'a>(
         .any(|yaml| Some(yaml.0.owner_id) == session.user_id);
     let current_user_has_yaml_in_room = user_has_yaml || is_my_room;
 
-    let truncated_names = if room_info.is_some() {
-        let player_names: Vec<&str> = yamls
-            .iter()
-            .map(|(yaml, _)| yaml.player_name.as_str())
-            .collect();
-        compute_ap_slot_names(&player_names)
-    } else {
-        HashMap::new()
-    };
+    let slot_names =
+        compute_ap_slot_names(&Vec::from_iter(yamls.iter().map(|(yaml, _)| yaml.clone())));
 
     Ok(RoomTpl {
         base: TplContext::from_session(
@@ -146,7 +139,7 @@ pub async fn room<'a>(
         room_info,
         current_user_has_yaml_in_room: user_has_yaml,
         game_display_names,
-        truncated_names,
+        slot_names,
         base_chip,
     })
 }
@@ -221,6 +214,21 @@ async fn upload_yaml(
         }
     }
 
+    let long_name_warnings = Vec::from_iter(
+        games
+            .iter()
+            .flat_map(|game| long_name_warnings(&game.parsed.name, game.document)),
+    );
+
+    // Archipelago takes any name, but a game may not be able to show it
+    let names_beyond_ascii = games
+        .iter()
+        .map(|game| game.parsed.name.as_str())
+        .filter(|name| !name.is_ascii())
+        .map(|name| format!("'{name}'"))
+        .join(", ");
+
+    let owner_id = session.user_id();
     conn.transaction::<(), Error, _>(|conn| {
         async move {
             for (
@@ -240,7 +248,7 @@ async fn upload_yaml(
             {
                 let new_yaml = NewYaml {
                     id: YamlId::new_v4(),
-                    owner_id: session.user_id(),
+                    owner_id,
                     room_id,
                     content: document,
                     player_name: &parsed.name,
@@ -263,6 +271,17 @@ async fn upload_yaml(
     })
     .instrument(tracing::info_span!("add_yamls_to_room_transaction"))
     .await?;
+
+    if !names_beyond_ascii.is_empty() {
+        let warning = format!(
+            "Some games can only show plain English letters, digits and punctuation in a player \
+             name. Check that yours can show {names_beyond_ascii} before the room is generated."
+        );
+        session.0.push_warning(&warning, ctx).await?;
+    }
+    for warning in long_name_warnings {
+        session.0.push_warning(&warning, ctx).await?;
+    }
 
     Ok(Redirect::to(uri!(room(room_id))))
 }
@@ -399,25 +418,11 @@ pub async fn download_yamls<'a>(
 
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let mut emitted_names = HashSet::new();
-
-    for yaml in yamls {
-        let player_name = yaml.sanitized_name();
-        let mut original_file_name = format!("{player_name}.yaml");
-
-        let mut suffix = 0u64;
-        if emitted_names.contains(&original_file_name.to_lowercase()) {
-            loop {
-                let new_file_name = format!("{player_name}_{suffix}.yaml");
-                if !emitted_names.contains(&new_file_name.to_lowercase()) {
-                    original_file_name = new_file_name;
-                    break;
-                }
-                suffix += 1;
-            }
-        }
-        writer.start_file(original_file_name.clone(), options)?;
-        emitted_names.insert(original_file_name.to_lowercase());
+    // Generation is given this zip: its file names are the ones the slots are computed from,
+    // see `get_slots`
+    let file_names = yaml_file_names(yamls.iter().map(|yaml| yaml.sanitized_name()));
+    for (yaml, file_name) in yamls.iter().zip(file_names) {
+        writer.start_file(file_name, options)?;
         writer.write_all(yaml.current_content().as_bytes())?;
     }
 
@@ -574,10 +579,9 @@ pub async fn download_patch<'a>(
         buf
     };
 
-    let value = format!("attachment; filename=\"{patch_path}\"");
     Ok(NamedBuf {
         content: buf,
-        headers: Header::new(CONTENT_DISPOSITION.as_str(), value),
+        headers: attachment(&patch_path),
     })
 }
 

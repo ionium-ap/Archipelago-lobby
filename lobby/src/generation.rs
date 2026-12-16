@@ -42,31 +42,90 @@ pub fn get_generation_info(job_id: JobId, output_dir: &Path) -> Result<Generatio
     })
 }
 
-pub fn get_slots(room_yamls: &[YamlWithoutContent]) -> Vec<(String, YamlId)> {
-    let mut room_yamls_with_resolved_names = Vec::with_capacity(room_yamls.len());
+/// What Archipelago orders the YAMLs it generates from by: their file names, compared with
+/// Python's `str.casefold()`, Unicode's full case folding. Not lowercasing, which differs for
+/// `ß` (folded to `ss`), a final Greek sigma (`ς`, folded to `σ`) and Greek symbol letters
+/// such as `ϐ`, among others.
+pub fn ap_sort_key(file_name: &str) -> String {
+    caseless::default_case_fold_str(file_name)
+}
 
-    // This is the same logic as in the room YAML download
+/// The file name of each YAML in the zip of the room's YAMLs that generation is given, in the
+/// order of the player names given, sanitized. No two fold the same, see [`ap_sort_key`]:
+/// Archipelago would order those by the order its filesystem lists them in.
+pub fn yaml_file_names(sanitized_names: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut emitted_names = HashSet::new();
-    for yaml in room_yamls {
-        let player_name = yaml.sanitized_name();
-        let mut original_file_name = format!("{player_name}.yaml");
-
-        let mut suffix = 0u64;
-        if emitted_names.contains(&original_file_name.to_lowercase()) {
-            loop {
-                let new_file_name = format!("{player_name}_{suffix}.yaml");
-                if !emitted_names.contains(&new_file_name.to_lowercase()) {
-                    original_file_name = new_file_name;
-                    break;
-                }
+    sanitized_names
+        .into_iter()
+        .map(|player_name| {
+            let mut file_name = format!("{player_name}.yaml");
+            let mut suffix = 0u64;
+            while !emitted_names.insert(ap_sort_key(&file_name)) {
+                file_name = format!("{player_name}_{suffix}.yaml");
                 suffix += 1;
             }
-        }
-        emitted_names.insert(original_file_name.to_lowercase());
-        room_yamls_with_resolved_names.push((original_file_name, yaml.id))
+            file_name
+        })
+        .collect()
+}
+
+/// The YAMLs of the room in the order of their slots, with their file names
+pub fn get_slots(room_yamls: &[YamlWithoutContent]) -> Vec<(String, YamlId)> {
+    let file_names = yaml_file_names(room_yamls.iter().map(|yaml| yaml.sanitized_name()));
+    let mut slots = Vec::from_iter(file_names.into_iter().zip(room_yamls.iter().map(|y| y.id)));
+    slots.sort_by_cached_key(|(file_name, _)| ap_sort_key(file_name));
+
+    slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ap_sort_key, yaml_file_names};
+
+    fn names(names: &[&str]) -> Vec<String> {
+        yaml_file_names(names.iter().map(|name| name.to_string()))
     }
 
-    room_yamls_with_resolved_names.sort_by_cached_key(|(r, _)| r.to_lowercase());
+    #[test]
+    fn test_slots_are_in_the_order_python_casefold_gives() {
+        let mut file_names = vec![
+            "Strasse1.yaml",
+            "Straße.yaml",
+            "ΑΣ~.yaml",
+            "ΑΣa.yaml",
+            "ϐήτα.yaml",
+            "βα.yaml",
+            "γ.yaml",
+            "zz.yaml",
+        ];
+        file_names.sort_by_cached_key(|name| ap_sort_key(name));
 
-    room_yamls_with_resolved_names
+        // `sorted(names, key=str.casefold)` in Python 3.12, as the generator runs it. Sorted by
+        // `str.lower` instead, each of the three pairs would be the other way around.
+        let python = [
+            "Straße.yaml",
+            "Strasse1.yaml",
+            "zz.yaml",
+            "ΑΣa.yaml",
+            "ΑΣ~.yaml",
+            "ϐήτα.yaml",
+            "βα.yaml",
+            "γ.yaml",
+        ];
+        assert_eq!(file_names, python);
+    }
+
+    #[test]
+    fn test_file_names_that_differ_only_in_case_get_a_suffix() {
+        assert_eq!(names(&["a", "A", "a"]), ["a.yaml", "A_0.yaml", "a_1.yaml"]);
+    }
+
+    #[test]
+    fn test_file_names_that_fold_the_same_get_a_suffix() {
+        // Archipelago would order the two by how its filesystem lists them
+        assert_eq!(
+            names(&["Straße", "Strasse", "ΟΔΟΣ", "οδοσ"]),
+            ["Straße.yaml", "Strasse_0.yaml", "ΟΔΟΣ.yaml", "οδοσ_0.yaml"]
+        );
+    }
 }
