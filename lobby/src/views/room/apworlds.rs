@@ -15,6 +15,7 @@ use crate::session::Session;
 use crate::utils::ZipFile;
 use crate::views::filters;
 use crate::views::options_gen::base_query;
+use crate::yaml::games_of_yamls;
 use crate::{Context, LobbyConfig, TplContext};
 
 #[derive(Template, WebTemplate)]
@@ -85,7 +86,32 @@ pub async fn room_download_all_worlds<'a>(
     resolve_room_worlds(&room, &*index_manager.index_for(&room.ap_version).await?)?;
 
     Ok(index_manager
-        .download_apworlds(&room.ap_version, &room.settings.manifest)
+        .download_apworlds(&room.ap_version, &room.settings.manifest, None)
+        .await?)
+}
+
+/// Only the worlds of the games the room's YAMLs can roll, the ones a generation of the room
+/// would be given
+#[rocket::get("/room/<room_id>/worlds/download_used")]
+#[tracing::instrument(skip(ctx, _session, index_manager, redirect_to))]
+pub async fn room_download_used_worlds<'a>(
+    room_id: RoomId,
+    _session: LoggedInSession,
+    index_manager: &'a State<IndexManager>,
+    redirect_to: &'a RedirectTo,
+    ctx: &'a State<Context>,
+) -> Result<ZipFile<'a>> {
+    redirect_to.set(&format!("/room/{room_id}"));
+
+    let mut conn = ctx.db_pool.get().await?;
+    let room = db::get_room(room_id, &mut conn).await?;
+    let yamls = db::get_yamls_for_room(room_id, &mut conn).await?;
+    drop(conn);
+    resolve_room_worlds(&room, &*index_manager.index_for(&room.ap_version).await?)?;
+    let games = games_of_yamls(yamls.iter().map(db::Yaml::current_content))?;
+
+    Ok(index_manager
+        .download_apworlds(&room.ap_version, &room.settings.manifest, Some(&games))
         .await?)
 }
 
@@ -104,5 +130,9 @@ fn resolve_room_worlds(room: &Room, index: &Index) -> Result<BTreeMap<String, (W
 }
 
 pub fn routes() -> Vec<rocket::Route> {
-    rocket::routes![room_worlds, room_download_all_worlds]
+    rocket::routes![
+        room_worlds,
+        room_download_all_worlds,
+        room_download_used_worlds
+    ]
 }

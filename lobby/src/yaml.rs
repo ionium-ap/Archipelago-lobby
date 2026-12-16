@@ -42,6 +42,28 @@ pub fn read_yaml<'de, T: serde::Deserialize<'de>>(
     serde_saphyr::from_str_with_options(yaml, options)
 }
 
+/// The games the YAMLs can roll, by name: the ones a generation of them needs the worlds of.
+/// A YAML that weighs several games names each of them, even one weighed 0.
+pub fn games_of_yamls<'a>(contents: impl IntoIterator<Item = &'a str>) -> Result<HashSet<String>> {
+    let mut games = HashSet::new();
+    for content in contents {
+        let Ok(parsed) = read_yaml::<YamlFile>(content) else {
+            Err(anyhow!(
+                "Internal error, unable to reparse a YAML that was already parsed before"
+            ))?
+        };
+
+        match parsed.game {
+            YamlGame::Name(name) => {
+                games.insert(name);
+            }
+            YamlGame::Map(names) => games.extend(names.into_keys()),
+        }
+    }
+
+    Ok(games)
+}
+
 #[tracing::instrument(skip_all)]
 pub fn parse_raw_yamls(yamls: &[&str]) -> Result<Vec<(String, YamlFile)>> {
     let yaml = yamls
@@ -671,7 +693,22 @@ pub async fn queue_yaml_validation(
 mod tests {
     use counter::Counter;
 
-    use crate::yaml::get_ap_player_name;
+    use crate::yaml::{games_of_yamls, get_ap_player_name};
+
+    #[test]
+    fn test_games_of_yamls_names_every_game_a_yaml_can_roll() {
+        let single = "name: a\ngame: Clique\n";
+        let weighed = "name: b\ngame:\n  Clique: 1\n  APQuest: 2\n  Hylics 2: 0\n";
+        let games = games_of_yamls([single, weighed]).unwrap();
+        let mut games = Vec::from_iter(games);
+        games.sort();
+        assert_eq!(games, ["APQuest", "Clique", "Hylics 2"]);
+    }
+
+    #[test]
+    fn test_games_of_yamls_refuses_a_yaml_it_cannot_read() {
+        assert!(games_of_yamls(["name: a\n"]).is_err());
+    }
 
     #[test]
     fn test_simple_ap_name() {

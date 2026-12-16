@@ -1,19 +1,13 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use crate::{
-    db::{
-        self, Generation, GenerationStatus, Room, RoomId, Yaml, YamlFile, YamlGame,
-        YamlValidationStatus,
-    },
+    db::{self, Generation, GenerationStatus, Room, RoomId, Yaml, YamlValidationStatus},
     error::{ApiResult, RedirectTo},
     generation::get_generation_info,
     index_manager::IndexManager,
     jobs::{GenerationOutDir, GenerationParams, GenerationQueue},
     session::{ChangesData, LoggedInSession},
-    yaml::read_yaml,
+    yaml::games_of_yamls,
 };
 use apwm::Index;
 use askama::Template;
@@ -383,24 +377,7 @@ async fn enqueue_gen_job(
     index: &Index,
     conn: &mut AsyncPgConnection,
 ) -> Result<JobId> {
-    let required_worlds = yamls
-        .iter()
-        .map(|yaml| {
-            let Ok(parsed) = read_yaml::<YamlFile>(&yaml.current_content()) else {
-                Err(anyhow::anyhow!(
-                    "Internal error, unable to reparse a YAML that was already parsed before"
-                ))?
-            };
-
-            Ok(match parsed.game {
-                YamlGame::Name(name) => vec![name],
-                YamlGame::Map(names) => names.keys().cloned().collect(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<HashSet<_>>();
+    let required_worlds = games_of_yamls(yamls.iter().map(Yaml::current_content))?;
 
     // Freeze the room manifest to the status it is when we gen
     let mut current_manifest = room.settings.manifest.0.clone();

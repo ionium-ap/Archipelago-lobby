@@ -50,7 +50,10 @@
     {% if base.is_logged_in %}
     <tr>
         <td>Download</td>
-        <td><a class="button-emulator validation-button" href="/room/{{room.id}}/worlds/download_all">Download all apworlds</a></td>
+        <td>
+            <a class="button-emulator validation-button" href="/room/{{room.id}}/worlds/download_all">Download all apworlds</a>
+            <a class="button-emulator validation-button" href="/room/{{room.id}}/worlds/download_used" title="Only the apworlds of the games in the room's YAMLs">Download used apworlds</a>
+        </td>
     </tr>
     {% endif %}
 </table>

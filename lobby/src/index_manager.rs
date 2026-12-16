@@ -5,6 +5,7 @@ use redis::AsyncCommands;
 use rocket::http::Header;
 use semver::Version;
 use std::{
+    collections::HashSet,
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -455,10 +456,13 @@ impl IndexManager {
         Some((path, version.clone()))
     }
 
+    /// A zip of the manifest's worlds that don't ship with Archipelago. With `only_games`, just
+    /// the worlds of those games, by game name, and under another file name.
     pub async fn download_apworlds(
         &self,
         base: &Version,
         manifest: &Manifest,
+        only_games: Option<&HashSet<String>>,
     ) -> Result<ZipFile<'_>> {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
         let options = zip::write::SimpleFileOptions::default()
@@ -480,6 +484,9 @@ impl IndexManager {
             if origin.is_supported() {
                 continue;
             }
+            if only_games.is_some_and(|games| !games.contains(&world.name)) {
+                continue;
+            }
 
             let file_path = index.get_world_local_path(apworlds_path, world_name, version);
             writer.start_file(format!("{prefix}/{world_name}.apworld"), options)?;
@@ -490,7 +497,11 @@ impl IndexManager {
             buffer.clear();
         }
 
-        let value = "attachment; filename=\"apworlds.zip\"";
+        let value = if only_games.is_some() {
+            "attachment; filename=\"used_apworlds.zip\""
+        } else {
+            "attachment; filename=\"apworlds.zip\""
+        };
         let content = writer.finish()?.into_inner();
 
         Ok(ZipFile {

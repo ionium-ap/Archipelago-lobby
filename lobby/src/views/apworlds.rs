@@ -90,7 +90,9 @@ async fn download_all<'a>(
         let index = index_manager.index_for(&base).await?;
         Manifest::from_index_with_default_versions(&index)?
     };
-    Ok(index_manager.download_apworlds(&base, &manifest).await?)
+    Ok(index_manager
+        .download_apworlds(&base, &manifest, None)
+        .await?)
 }
 
 #[rocket::get("/worlds/download/<world_name>/<version>")]
