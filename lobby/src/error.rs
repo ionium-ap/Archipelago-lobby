@@ -115,8 +115,9 @@ const INTERNAL_ERROR_MESSAGE: &str = "The lobby ran into a problem: try again la
 /// A message for whoever sent the request, such as why it was refused, and the status it is
 /// sent with. Build one with [`for_client`] for a request that can't work as it was sent (400),
 /// [`refused`] for one the user isn't allowed to make (403), [`missing`] for something that
-/// isn't there (404) and [`unavailable`] for one to try again later (503). A tool goes by the
-/// status: it retries a 5xx, and not the others.
+/// isn't there (404), [`conflict`] for one that can't work until someone fixes what it is about
+/// (409) and [`unavailable`] for one to try again later (503). A tool goes by the status: it
+/// retries a 5xx, and not the others.
 ///
 /// Which messages need it depends on how the route answers:
 ///
@@ -167,6 +168,12 @@ pub fn refused(message: impl Into<String>) -> anyhow::Error {
 /// A request for something that isn't there: a 404 with this message, see [`ForClient`]
 pub fn missing(message: impl Into<String>) -> anyhow::Error {
     with_status(Status::NotFound, message)
+}
+
+/// A request that can't work until someone fixes what it is about, such as a room whose
+/// manifest no longer resolves: a 409 with this message, see [`ForClient`]
+pub fn conflict(message: impl Into<String>) -> anyhow::Error {
+    with_status(Status::Conflict, message)
 }
 
 /// A request that may work if tried again later: a 503 with this message, see [`ForClient`]
