@@ -3,11 +3,11 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Write};
 
 use crate::db::{self, BundleId, Json, NewYaml, Room, RoomId, YamlId, YamlWithoutContent};
-use crate::error::{Error, RedirectTo, Result, WithContext};
+use crate::error::{missing, Error, RedirectTo, Result, WithContext};
 use crate::generation::get_generation_info;
 use crate::index_manager::IndexManager;
 use crate::jobs::{GenerationOutDir, YamlValidationQueue};
-use crate::session::{LoggedInSession, Session};
+use crate::session::{ChangesData, LoggedInSession, Session};
 use crate::utils::{NamedBuf, ZipFile};
 use crate::views::api;
 use crate::views::filters;
@@ -307,12 +307,13 @@ fn build_unsupported_games_messages(
 }
 
 #[get("/room/<room_id>/delete_bundle/<bundle_id>")]
-#[tracing::instrument(skip(redirect_to, session, ctx))]
+#[tracing::instrument(skip(redirect_to, session, _changes, ctx))]
 pub async fn delete_bundle(
     redirect_to: &RedirectTo,
     room_id: RoomId,
     bundle_id: BundleId,
     session: LoggedInSession,
+    _changes: ChangesData,
     ctx: &State<Context>,
 ) -> Result<Redirect> {
     redirect_to.set(&format!("/room/{room_id}"));
@@ -341,12 +342,13 @@ pub async fn delete_bundle(
 }
 
 #[get("/room/<room_id>/delete/<yaml_id>")]
-#[tracing::instrument(skip(redirect_to, session, ctx))]
+#[tracing::instrument(skip(redirect_to, session, _changes, ctx))]
 pub async fn delete_yaml(
     redirect_to: &RedirectTo,
     room_id: RoomId,
     yaml_id: YamlId,
     session: LoggedInSession,
+    _changes: ChangesData,
     ctx: &State<Context>,
 ) -> Result<Redirect> {
     redirect_to.set(&format!("/room/{room_id}"));
@@ -533,20 +535,18 @@ pub async fn download_patch<'a>(
     let mut conn = ctx.db_pool.get().await?;
 
     let Some(generation) = db::get_generation_for_room(room_id, &mut conn).await? else {
-        Err(anyhow::anyhow!("No generation found for this room"))?
+        Err(missing("No generation found for this room"))?
     };
 
     let generation_info = get_generation_info(generation.job_id, &gen_output_dir.0)?;
     let Some(generation_file) = generation_info.output_file else {
-        Err(anyhow::anyhow!(
-            "Generation doesn't have a valid output file"
-        ))?
+        Err(missing("Generation doesn't have a valid output file"))?
     };
 
     let yaml = db::get_yaml_in_room(room_id, yaml_id, &mut conn).await?;
     let Some(patch_path) = yaml.patch.clone() else {
-        Err(anyhow::anyhow!(
-            "This YAML doesn't have a patch file associated with it"
+        Err(missing(
+            "This YAML doesn't have a patch file associated with it",
         ))?
     };
 

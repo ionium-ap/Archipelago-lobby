@@ -1,12 +1,11 @@
 use crate::db::Room;
-use crate::error::Result;
+use crate::error::{missing, refused, Result};
 use crate::{
     db::{self, ApVersion, NewRoomTemplate, RoomTemplate, RoomTemplateId},
     error::RedirectTo,
     index_manager::IndexManager,
-    session::LoggedInSession,
+    session::{ChangesData, LoggedInSession},
 };
-use anyhow::anyhow;
 use askama::Template;
 use askama_web::WebTemplate;
 use rocket::FromForm;
@@ -235,7 +234,7 @@ async fn edit_template<'a>(
     let template = db::get_room_template_by_id(tpl_id, &mut conn).await?;
     let is_my_template = template.settings.author_id == session.user_id();
     if !is_my_template && !template.global {
-        Err(anyhow!("You are not allowed to edit this template"))?;
+        Err(refused("You are not allowed to edit this template"))?;
     }
 
     // A template's manifest is about the worlds of the Archipelago version its rooms get.
@@ -341,11 +340,12 @@ async fn edit_tpl_submit<'a>(
 }
 
 #[get("/room-templates/<tpl_id>/delete")]
-#[tracing::instrument(skip(ctx, session))]
+#[tracing::instrument(skip(ctx, session, _changes))]
 async fn delete_template(
     ctx: &State<Context>,
     tpl_id: RoomTemplateId,
     session: LoggedInSession,
+    _changes: ChangesData,
 ) -> Result<Redirect> {
     let mut conn = ctx.db_pool.get().await?;
     let tpl = db::get_room_template_by_id(tpl_id, &mut conn).await?;
@@ -375,7 +375,7 @@ pub async fn list_associated_rooms<'a>(
         tpl.global || session.0.is_admin || session.0.user_id == Some(tpl.settings.author_id);
 
     if !is_my_tpl {
-        return Err(anyhow::anyhow!("Couldn't find the given template").into());
+        return Err(missing("Couldn't find the given template").into());
     }
 
     let current_page = page.unwrap_or(1);

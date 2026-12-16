@@ -26,7 +26,7 @@ use crate::{
 use crate::{generation::get_slots, views::YamlContent};
 use crate::{
     jobs::GenerationOutDir,
-    session::{AdminSession, Session},
+    session::{AdminSession, ChangesData, Session},
     Context,
 };
 
@@ -371,11 +371,12 @@ pub(crate) async fn yaml_info(
 }
 
 #[get("/room/<room_id>/retry/<yaml_id>")]
-#[tracing::instrument(skip(session, index_manager, yaml_validation_queue, ctx))]
+#[tracing::instrument(skip(session, _changes, index_manager, yaml_validation_queue, ctx))]
 pub(crate) async fn retry_yaml(
     room_id: RoomId,
     yaml_id: YamlId,
     session: LoggedInSession,
+    _changes: ChangesData,
     index_manager: &State<IndexManager>,
     yaml_validation_queue: &State<YamlValidationQueue>,
     ctx: &State<Context>,
@@ -397,7 +398,10 @@ pub(crate) async fn retry_yaml(
         || session.user_id() == yaml.owner_id;
 
     if !is_allowed {
-        Err(anyhow!("You're not allowed to retry this validation job"))?
+        return Err(ApiError {
+            error: anyhow!("You're not allowed to retry this validation job"),
+            status: Status::Forbidden,
+        });
     }
 
     let mut conn = ctx.db_pool.get().await?;
@@ -414,9 +418,10 @@ pub(crate) async fn retry_yaml(
 }
 
 #[get("/room/<room_id>/refresh_patches")]
-#[tracing::instrument(skip(_session, gen_output_dir, ctx))]
+#[tracing::instrument(skip(_session, _changes, gen_output_dir, ctx))]
 pub(crate) async fn refresh_patches(
     _session: AdminSession,
+    _changes: ChangesData,
     room_id: RoomId,
     gen_output_dir: &State<GenerationOutDir>,
     ctx: &State<Context>,
@@ -563,8 +568,7 @@ pub(crate) async fn game_options(
         options_gen_queue,
         options_cache,
     )
-    .await
-    .status(Status::InternalServerError)?;
+    .await?;
 
     let result: Vec<OptionInfo> = options
         .iter()
@@ -762,11 +766,7 @@ pub(crate) async fn edit_yaml(
             index_manager,
             yaml_validation_queue,
         )
-        .await
-        .map_err(|e| ApiError {
-            error: e.0,
-            status: Status::InternalServerError,
-        })?;
+        .await?;
 
         let (apworlds, validation_status, last_error, location_counts) = match validation_result {
             YamlValidationJobResult::Success(apworlds, location_counts) => (

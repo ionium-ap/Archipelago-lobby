@@ -1,4 +1,6 @@
-use apwm::World;
+use std::collections::BTreeMap;
+
+use apwm::{Index, World};
 use askama::Template;
 use askama_web::WebTemplate;
 use itertools::Itertools;
@@ -6,7 +8,7 @@ use rocket::State;
 use semver::Version;
 
 use crate::db::{self, Room, RoomId};
-use crate::error::{RedirectTo, Result};
+use crate::error::{conflict, RedirectTo, Result};
 use crate::index_manager::IndexManager;
 use crate::session::LoggedInSession;
 use crate::session::Session;
@@ -45,15 +47,7 @@ pub async fn room_worlds<'a>(
     let can_review = room.can_review(session.is_admin, session.user_id);
 
     let index = index_manager.index_for(&room.ap_version).await?.clone();
-    let (apworlds, resolve_errors) = room.settings.manifest.resolve_with(&index);
-    if !resolve_errors.is_empty() {
-        Err(anyhow::anyhow!(
-            "Error while resolving apworlds for this room: {}",
-            resolve_errors.iter().join("\n")
-        ))?
-    }
-
-    let mut apworlds = Vec::from_iter(apworlds);
+    let mut apworlds = Vec::from_iter(resolve_room_worlds(&room, &index)?);
     apworlds.sort_by_key(|(_, (world, _))| world.display_name.to_lowercase());
 
     let options_query = base_query(index_manager, &room.ap_version).await;
@@ -88,10 +82,25 @@ pub async fn room_download_all_worlds<'a>(
 
     let mut conn = ctx.db_pool.get().await?;
     let room = db::get_room(room_id, &mut conn).await?;
+    resolve_room_worlds(&room, &*index_manager.index_for(&room.ap_version).await?)?;
 
     Ok(index_manager
         .download_apworlds(&room.ap_version, &room.settings.manifest)
         .await?)
+}
+
+/// The worlds the room's manifest enables, with their versions on the room's base. The editor
+/// only saves a manifest that resolves, so one that doesn't is from an index changed since:
+/// a 409, which the room's owner or an admin has to fix.
+fn resolve_room_worlds(room: &Room, index: &Index) -> Result<BTreeMap<String, (World, Version)>> {
+    let (apworlds, resolve_errors) = room.settings.manifest.resolve_with(index);
+    if !resolve_errors.is_empty() {
+        Err(conflict(format!(
+            "Error while resolving apworlds for this room: {}",
+            resolve_errors.iter().join("\n")
+        )))?
+    }
+    Ok(apworlds)
 }
 
 pub fn routes() -> Vec<rocket::Route> {

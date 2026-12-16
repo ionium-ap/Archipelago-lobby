@@ -27,6 +27,7 @@ pub mod queues;
 pub mod room;
 pub mod room_settings;
 pub mod room_templates;
+pub mod tool_login;
 mod utils;
 
 pub use room::YamlContent;

@@ -18,9 +18,9 @@ use rocket::State;
 use semver::Version;
 use std::collections::BTreeMap;
 
-use crate::error::{RedirectTo, Result};
+use crate::error::{for_client, missing, RedirectTo, Result};
 use crate::index_manager::IndexManager;
-use crate::session::{AdminSession, LoggedInSession};
+use crate::session::{AdminSession, ChangesData, LoggedInSession};
 use crate::utils::{RenamedFile, ZipFile};
 use crate::views::filters;
 use crate::views::options_gen::{base_query, requested_base, selectable_bases};
@@ -108,13 +108,14 @@ async fn download_world<'a>(
     let world = index
         .worlds
         .get(world_name)
-        .context("This APworld doesn't seem to exist")?;
+        .ok_or_else(|| missing("This APworld doesn't seem to exist"))?;
 
-    let version = semver::Version::parse(version).context("The passed version isn't valid")?;
+    let version = semver::Version::parse(version)
+        .map_err(|_| for_client("The passed version isn't valid"))?;
 
     let _origin = world
         .get_version(&version)
-        .context("The specified version doesn't exist for this apworld")?;
+        .ok_or_else(|| missing("The specified version doesn't exist for this apworld"))?;
 
     let apworld_path = index_manager
         .apworlds_path
@@ -141,6 +142,7 @@ async fn refresh_worlds(
     yaml_validation_queue: &State<YamlValidationQueue>,
     ctx: &State<Context>,
     _session: AdminSession,
+    _changes: ChangesData,
 ) -> Result<()> {
     let old_index = index_manager.snapshot().await;
     index_manager.update().await?;

@@ -18,6 +18,7 @@ use instrumentation::QueueCounters;
 use otlp::TracingFairing;
 use rocket::config::ShutdownConfig;
 use rocket::data::{Limits, ToByteUnit};
+use rocket::either::Either;
 use rocket::http::{Method, Status};
 use rocket::response::Redirect;
 use rocket::route::{Handler, Outcome};
@@ -114,34 +115,94 @@ impl<'a> TplContext<'a> {
     }
 }
 
-#[catch(401)]
-async fn unauthorized<'r>(req: &'r Request<'r>) -> crate::error::Result<Redirect> {
-    let ctx = req.rocket().state::<Context>().unwrap();
+/// What a catcher answers: a redirect for the browser, or for a tool logged in with a token,
+/// which has no page of the lobby to show a message on, the status and the message
+type CaughtResponse = crate::error::Result<Either<Redirect, error::BearerError>>;
 
+#[catch(401)]
+async fn unauthorized<'r>(req: &'r Request<'r>) -> CaughtResponse {
+    if session::is_api_token_request(req) {
+        // Only a login that doesn't work is a 401, so that the tool knows to log in again
+        let Some(session) = Session::from_request_async(req).await else {
+            return Ok(Either::Right(error::BearerError::plain(
+                Status::ServiceUnavailable,
+                session::TOKEN_LOOKUP_FAILED,
+            )));
+        };
+        return Ok(Either::Right(if session.is_logged_in {
+            error::BearerError::insufficient_scope("Your account isn't allowed to do that")
+        } else {
+            error::BearerError::invalid_token("Your login has expired or was revoked: log in again")
+        }));
+    }
+
+    let ctx = req.rocket().state::<Context>().unwrap();
     let session = Session::from_request_sync(req);
     if session.is_logged_in {
         session
             .push_error("You don't have the rights to see this page", ctx)
             .await?;
-        return Ok(Redirect::to("/"));
+        return Ok(Either::Left(Redirect::to("/")));
     }
 
-    Ok(Redirect::to(format!(
+    Ok(Either::Left(Redirect::to(format!(
         "/auth/login?redirect={}",
         req.uri().path()
-    )))
+    ))))
+}
+
+#[catch(403)]
+async fn forbidden<'r>(req: &'r Request<'r>) -> CaughtResponse {
+    if session::is_api_token_request(req) {
+        return Ok(Either::Right(error::BearerError::insufficient_scope(
+            "A tool's login can only read: do this on the lobby in your browser",
+        )));
+    }
+
+    let ctx = req.rocket().state::<Context>().unwrap();
+    let session = Session::from_request_sync(req);
+    session
+        .push_error("You don't have the rights to do that", ctx)
+        .await?;
+    Ok(Either::Left(Redirect::to("/")))
+}
+
+/// For a tool, only a token that couldn't be looked up ends here: the lobby's own 503s are
+/// answered by their routes. Not a 401, which would tell the tool to throw the token away. A
+/// browser has no token, so it is told something more general, like on the other catchers.
+#[catch(503)]
+async fn service_unavailable<'r>(req: &'r Request<'r>) -> CaughtResponse {
+    if session::is_api_token_request(req) {
+        return Ok(Either::Right(error::BearerError::plain(
+            Status::ServiceUnavailable,
+            session::TOKEN_LOOKUP_FAILED,
+        )));
+    }
+
+    let ctx = req.rocket().state::<Context>().unwrap();
+    let session = Session::from_request_sync(req);
+    session
+        .push_error("The lobby can't do that right now: try again later", ctx)
+        .await?;
+    Ok(Either::Left(Redirect::to("/")))
 }
 
 #[catch(422)]
-async fn unprocessable_entity<'r>(req: &'r Request<'r>) -> crate::error::Result<Redirect> {
+async fn unprocessable_entity<'r>(req: &'r Request<'r>) -> CaughtResponse {
+    const MESSAGE: &str = "Invalid URL: the resource identifier is malformed";
+    if session::is_api_token_request(req) {
+        return Ok(Either::Right(error::BearerError::plain(
+            Status::UnprocessableEntity,
+            MESSAGE,
+        )));
+    }
+
     let ctx = req.rocket().state::<Context>().unwrap();
     let session = Session::from_request_sync(req);
 
-    session
-        .push_error("Invalid URL: the resource identifier is malformed", ctx)
-        .await?;
+    session.push_error(MESSAGE, ctx).await?;
 
-    Ok(Redirect::to("/"))
+    Ok(Either::Left(Redirect::to("/")))
 }
 
 #[derive(Clone)]
@@ -150,10 +211,17 @@ struct MetricsRoute(PrometheusMetrics, QueueCounters, RoomMetrics);
 #[rocket::async_trait]
 impl Handler for MetricsRoute {
     async fn handle<'r>(&self, req: &'r Request<'_>, data: Data<'r>) -> Outcome<'r> {
-        let rocket::outcome::Outcome::Success(_admin_session) = req.guard::<AdminSession>().await
-        else {
-            return Outcome::Error(Status::Forbidden);
-        };
+        match req.guard::<AdminSession>().await {
+            rocket::outcome::Outcome::Success(_admin_session) => {}
+            // A tool gets the same answers as on any other route: the catchers tell it
+            // whether its login doesn't work or only lacks the rights
+            rocket::outcome::Outcome::Error((status, _)) if session::is_api_token_request(req) => {
+                return Outcome::Error(status)
+            }
+            // A scraper gets a plain 403, not the browser's redirect to a page
+            // that would read as a successful scrape
+            _ => return Outcome::from(req, (Status::Forbidden, "You need to be admin")),
+        }
 
         let yaml_validation_queue = req.rocket().state::<YamlValidationQueue>().unwrap();
         let ctx = req.rocket().state::<Context>().unwrap();
@@ -360,13 +428,22 @@ pub async fn main() -> crate::error::Result<()> {
         .mount("/", views::apworlds::routes())
         .mount("/", views::options_gen::routes())
         .mount("/auth/", views::auth::routes())
+        .mount("/auth/tool/", views::tool_login::routes())
         .mount("/api/", views::api::routes())
         .mount(
             "/metrics",
             MetricsRoute(prometheus, queue_counters, room_counters),
         )
         .mount("/queues", views::queues::routes())
-        .register("/", catchers![unauthorized, unprocessable_entity])
+        .register(
+            "/",
+            catchers![
+                unauthorized,
+                forbidden,
+                service_unavailable,
+                unprocessable_entity
+            ],
+        )
         .manage(ctx)
         .manage(discord_config)
         .manage(figment)

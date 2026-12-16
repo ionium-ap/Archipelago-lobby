@@ -1,7 +1,9 @@
 use super::utils::{base_options, BaseOption};
 use crate::{
     db::get_username,
-    error::{ApiError, ApiResult, RedirectTo, Result, WithStatus},
+    error::{
+        for_client, missing, unavailable, ApiError, ApiResult, RedirectTo, Result, WithStatus,
+    },
     index_manager::IndexManager,
     jobs::OptionsDef,
     session::Session,
@@ -623,10 +625,12 @@ pub(crate) async fn requested_base(
     let Some(base) = base else {
         return Ok(index_manager.default_base().await);
     };
-    let base =
-        Version::from_str(base).map_err(|_| anyhow!("{base:?} isn't an Archipelago version"))?;
+    let base = Version::from_str(base)
+        .map_err(|_| for_client(format!("{base:?} isn't an Archipelago version")))?;
     if !index_manager.offers(&base).await {
-        return Err(anyhow!("This lobby doesn't offer Archipelago {base}"));
+        return Err(for_client(format!(
+            "This lobby doesn't offer Archipelago {base}"
+        )));
     }
 
     Ok(base)
@@ -723,19 +727,21 @@ pub(crate) async fn get_options_def(
         .await?
     else {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job timed out");
-        Err(anyhow!(
-            "The option definitions could not get fetched, try again in a bit"
+        Err(unavailable(
+            "The option definitions could not get fetched, try again in a bit",
         ))?
     };
     if matches!(status, JobStatus::InternalError) {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job returned internal error");
-        Err(anyhow!(
-            "There was an unexpected error while generating option definitions, try again."
+        Err(unavailable(
+            "There was an unexpected error while generating option definitions, try again.",
         ))?
     }
     if matches!(status, JobStatus::Failure) {
         tracing::error!(%job_id, %apworld_name, %version, "Options gen job failed");
-        Err(anyhow!("Generating option definitions failed, try again."))?
+        Err(unavailable(
+            "Generating option definitions failed, try again.",
+        ))?
     }
 
     // The queue callback stored them before the job got reported as resolved. That callback may
@@ -827,7 +833,7 @@ async fn options_gen_api<'a>(
     let base = requested_base(index_manager, base).await?;
     let index = index_manager.index_for(&base).await?;
     let Some(apworld) = index.worlds.get(apworld_name) else {
-        Err(anyhow!("Unknown apworld"))?
+        Err(missing("Unknown apworld"))?
     };
     let mut apworlds: Vec<(String, String)> = index
         .worlds
@@ -842,7 +848,7 @@ async fn options_gen_api<'a>(
         .rev()
         .collect();
     if !versions.contains(&version.to_string()) {
-        Err(anyhow!("Unknown version for this apworld"))?
+        Err(missing("Unknown version for this apworld"))?
     }
     let display_name = apworld.display_name.clone();
     drop(index);
@@ -912,7 +918,7 @@ async fn options_apworld_versions<'a>(
         let wanted_base = requested_base(index_manager, base).await?;
         let index = index_manager.index_for(&wanted_base).await?;
         let Some(apworld) = index.worlds.get(apworld_name) else {
-            Err(anyhow!("Unknown apworld"))?
+            Err(missing("Unknown apworld"))?
         };
         apworld
             .versions

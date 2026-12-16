@@ -1,14 +1,16 @@
 use std::str::FromStr;
 
 use crate::config::DiscordConfig;
-use crate::error::Result;
-use crate::session::{is_banned, Session};
-use crate::{Context, Discord};
+use crate::error::{refused, Result};
+use crate::session::{is_banned, LoggedInSession, Session};
+use crate::{Context, Discord, LobbyConfig, TplContext};
+use askama::Template;
+use askama_web::WebTemplate;
 use http::HeaderValue;
 use reqwest::Url;
 use rocket::http::CookieJar;
 use rocket::response::Redirect;
-use rocket::{get, State};
+use rocket::{get, post, State};
 use rocket_oauth2::{OAuth2, TokenResponse};
 use tracing::Instrument;
 
@@ -20,11 +22,9 @@ fn login_discord(
     redirect: Option<String>,
     cookies: &CookieJar,
 ) -> Result<Redirect> {
-    if let Some(redirect) = redirect {
-        if redirect.starts_with('/') {
-            session.redirect_on_login = Some(redirect);
-        }
-    }
+    // Each login sets where it goes back to, so that one a user gave up on, such as a tool's,
+    // isn't where a later one ends up
+    session.redirect_on_login = redirect.filter(|r| is_lobby_path(r));
 
     session.save(cookies)?;
 
@@ -76,6 +76,8 @@ async fn login_discord_callback(
     session.user_id = Some(user_id);
     session.is_admin = config.admins.contains(&discord_id);
     session.is_logged_in = true;
+    // Used once, here: kept in the cookie, it would be where the next login ends up too
+    let redirect_on_login = session.redirect_on_login.take();
     session.save(cookies).unwrap();
 
     // Don't redirect loop a banned user to a privileged page
@@ -84,11 +86,46 @@ async fn login_discord_callback(
         return Ok(Redirect::to("/"));
     }
 
-    if let Some(redirect) = session.redirect_on_login {
+    // Checked again here, for a session saved before the check was what it is now
+    if let Some(redirect) = redirect_on_login.filter(|r| is_lobby_path(r)) {
         return Ok(Redirect::to(redirect));
     }
 
     Ok(Redirect::to("/"))
+}
+
+/// Whether `redirect` is a path on the lobby, which is all a login may send the user back to.
+/// A browser takes `//host` and `/\host` as another site. It also drops tabs and newlines from
+/// a URL before reading it, which would make `/\t/host` one too, so no control character is
+/// allowed.
+fn is_lobby_path(redirect: &str) -> bool {
+    let mut chars = redirect.chars();
+    chars.next() == Some('/')
+        && !matches!(chars.next(), Some('/' | '\\'))
+        && !redirect.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_lobby_path;
+
+    #[test]
+    fn a_login_only_sends_the_user_back_to_the_lobby() {
+        for path in ["/", "/room/42", "/auth/tool/authorize?state=a%2F%2Fb"] {
+            assert!(is_lobby_path(path), "{path:?} should be allowed");
+        }
+        for path in [
+            "",
+            "room/42",
+            "https://evil.example/",
+            "//evil.example/",
+            "/\\evil.example/",
+            "/\t/evil.example/",
+            "/\n/evil.example/",
+        ] {
+            assert!(!is_lobby_path(path), "{path:?} should be refused");
+        }
+    }
 }
 
 #[tracing::instrument(skip_all)]
@@ -139,6 +176,80 @@ fn logout(cookies: &CookieJar) -> Result<Redirect> {
     Ok(Redirect::to("/"))
 }
 
+/// The tools the user has logged in, see `views::tool_login`
+#[derive(Template, WebTemplate)]
+#[template(path = "auth/tokens.html")]
+struct ToolLoginsTpl<'a> {
+    base: TplContext<'a>,
+    tokens: Vec<crate::db::ApiToken>,
+    unused_days: i32,
+}
+
+#[get("/tokens")]
+#[tracing::instrument(skip_all)]
+async fn tool_logins<'a>(
+    session: LoggedInSession,
+    ctx: &'a State<Context>,
+    lobby_config: &State<LobbyConfig>,
+) -> Result<ToolLoginsTpl<'a>> {
+    let Some(user_id) = session.0.user_id else {
+        Err(refused(
+            "Only a user logged in through Discord has tool logins",
+        ))?
+    };
+
+    let mut conn = ctx.db_pool.get().await?;
+    let tokens = crate::db::list_api_tokens(user_id, &mut conn).await?;
+
+    Ok(ToolLoginsTpl {
+        base: TplContext::from_session(
+            "tool-logins",
+            session.0,
+            ctx,
+            lobby_config,
+            Some("Tool logins".to_string()),
+        )
+        .await,
+        tokens,
+        unused_days: crate::db::API_TOKEN_UNUSED_DAYS,
+    })
+}
+
+#[post("/tokens/<token_id>/revoke")]
+#[tracing::instrument(skip(session, ctx))]
+async fn revoke_tool_login(
+    token_id: uuid::Uuid,
+    session: LoggedInSession,
+    ctx: &State<Context>,
+) -> Result<Redirect> {
+    let Some(user_id) = session.0.user_id else {
+        Err(anyhow::anyhow!(
+            "Only a user logged in through Discord has tool logins"
+        ))?
+    };
+
+    let mut conn = ctx.db_pool.get().await?;
+    if crate::db::revoke_api_token(user_id, token_id, &mut conn).await? {
+        session
+            .0
+            .push_warning("The tool was logged out", ctx)
+            .await?;
+    } else {
+        session
+            .0
+            .push_error("That tool was already logged out", ctx)
+            .await?;
+    }
+
+    Ok(Redirect::to("/auth/tokens"))
+}
+
 pub fn routes() -> Vec<rocket::Route> {
-    rocket::routes![logout, login_discord, login_discord_callback]
+    rocket::routes![
+        logout,
+        login_discord,
+        login_discord_callback,
+        tool_logins,
+        revoke_tool_login
+    ]
 }

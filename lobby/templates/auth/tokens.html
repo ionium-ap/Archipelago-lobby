@@ -1,0 +1,41 @@
+{% extends "index/_base.html" %}
+
+{% block main %}
+<section class="help-section">
+    <h2><i class="fa fa-key"></i> Tool logins</h2>
+    <p>
+        Tools, such as apps and scripts on your computer, that you logged in to the lobby. They can see
+        what you can see, but not change anything. A tool's login stops working once it hasn't
+        been used for {{+ unused_days +}} days. Log a tool out if you no longer use it, or if you
+        don't recognise it.
+    </p>
+    {% if tokens.is_empty() %}
+        <div>No tool is logged in.</div>
+    {% else %}
+    <table class="styled tool-logins">
+        <thead>
+            <tr>
+                <th>Tool</th>
+                <th>Logged in</th>
+                <th>Last used</th>
+                <th>Stops working</th>
+                <th></th>
+            </tr>
+        </thead>
+        {% for token in tokens %}
+        <tr>
+            <td>{{ token.label }}</td>
+            <td><span class="time long-time">{{ token.created_at.format("%Y-%m-%dT%H:%M:%S") }}</span></td>
+            <td><span class="time long-time">{{ token.last_used_at.format("%Y-%m-%dT%H:%M:%S") }}</span></td>
+            <td><span class="time long-time">{{ token.expires_at().format("%Y-%m-%dT%H:%M:%S") }}</span></td>
+            <td class="actions">
+                <form method="POST" action="/auth/tokens/{{ token.id }}/revoke">
+                    <button type="submit" class="cancel-button"><i class="fa fa-sign-out"></i> Log out</button>
+                </form>
+            </td>
+        </tr>
+        {% endfor %}
+    </table>
+    {% endif %}
+</section>
+{% endblock %}
