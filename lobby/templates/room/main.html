@@ -169,7 +169,8 @@
                 {% let differs = slot_name != yaml.player_name.as_str() %}
                 {% let uploaded_at = yaml.created_at.format("%Y-%m-%dT%H:%M:%S") %}
                 {% let uploaded_title = yaml.created_at.format("Uploaded %Y-%m-%d %H:%M UTC") %}
-                <span class="player-name{% if differs %} slot-name-differs{% endif %}"{% if base.is_logged_in %} data-discord-name="@{{ discord_name }}"{% endif %}{% if differs %} data-written-as="{{ yaml.player_name }}"{% endif %} data-uploaded-at="{{ uploaded_at }}" title="{% if differs %}Written as {{ yaml.player_name }}&#10;{% endif %}{{ uploaded_title }}">{{ slot_name }}</span>
+                {# askama.toml suppresses whitespace next to tags: each `+` keeps a space #}
+                <span class="player-name{% if differs +%} slot-name-differs{% endif %}"{% if base.is_logged_in +%} data-discord-name="@{{ discord_name }}"{% endif %}{% if differs +%} data-written-as="{{ yaml.player_name }}"{% endif +%} data-uploaded-at="{{ uploaded_at }}" title="{% if differs %}Written as {{+ yaml.player_name }}&#10;{% endif %}{{ uploaded_title }}">{{ slot_name }}</span>
                 {{yaml.features|yaml_features|safe}}
                 {% match yaml.last_edited_by_name %}{% when Some with (editor) %}{% if base.is_logged_in %}<i class="fa fa-pen-to-square yaml-edited-indicator" title="Edited by {{+ editor }}"></i>{% else %}<i class="fa fa-pen-to-square yaml-edited-indicator" title="Edited by a helper"></i>{% endif %}{% when None %}{% endmatch %}
             </span>
